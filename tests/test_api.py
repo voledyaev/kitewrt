@@ -559,6 +559,54 @@ async def test_refresh_subscription_replaces_servers(setup):
     assert len(r.json()["subscriptions"][0]["servers"]) == 2
 
 
+@pytest.mark.parametrize("vpn_on", [False, True])
+async def test_reorder_subscriptions_persists_without_applying(setup, tmp_path, vpn_on):
+    client, state, pipeline, routes = setup
+    # Labels, sources and even node IDs can coincide across subscriptions.
+    for _ in range(2):
+        add = await client.post("/api/subscriptions", json={"source": "vless://u@node.test:443"})
+        assert add.status_code == 200
+    first, second = add.json()["subscriptions"]
+    selected = {"subscription_id": first["id"], "server_id": first["servers"][0]["id"]}
+    assert (await client.post("/api/server", json=selected)).status_code == 200
+    assert (await client.post("/api/toggle", json={"on": vpn_on})).status_code == 200
+    signals, revision = pipeline.signals, state.egress_revision
+    order = {"ids": [second["id"], first["id"]]}
+    for _ in range(2):  # Retrying the same complete order is idempotent.
+        r = await client.put("/api/subscriptions/order", json=order)
+        assert r.status_code == 200, r.text
+        assert r.json()["subscriptions"] == [second, first]
+        assert r.json()["active_server"] == selected
+        assert r.json()["vpn_on"] is vpn_on
+
+    reloaded = State(tmp_path / "state.json").snapshot()
+    assert [s.id for s in reloaded.subscriptions] == order["ids"]
+    assert reloaded.active_server.model_dump() == selected
+    assert reloaded.vpn_on is vpn_on
+    assert (pipeline.signals, state.egress_revision) == (signals, revision)
+    assert routes.requests == []
+
+
+async def test_reorder_subscriptions_rejects_stale_membership_and_duplicates(setup, tmp_path):
+    client, state, pipeline, _ = setup
+    a = await state.add_subscription("A", "https://a.test/list", [])
+    first = a.subscriptions[0].id
+    b = await state.add_subscription("B", "https://b.test/list", [])
+    second = b.subscriptions[1].id
+    disk_before = (tmp_path / "state.json").read_bytes()
+    for ids, status in [
+        ([first], 409),  # A stale client never drops a concurrent addition.
+        ([second, "deleted"], 409),
+        ([second, second], 400),
+        ([], 409),
+    ]:
+        r = await client.put("/api/subscriptions/order", json={"ids": ids})
+        assert r.status_code == status, r.text
+        assert state.snapshot() == b
+    assert (tmp_path / "state.json").read_bytes() == disk_before
+    assert pipeline.signals == 0
+
+
 async def test_patch_subscription_renames(setup):
     client, *_, routes = setup
     routes.add("http://p.test/x", httpx.Response(200, text=SAMPLE_VLESS_BODY))

@@ -78,7 +78,7 @@ Open **`http://192.168.8.1:8088/`** in any browser on the LAN — your router's 
 3. Pick a country.
 4. Flip the **VPN** switch on. Every device on the LAN now exits through the chosen server, with foreign-domain DNS handled inside the tunnel (instant fake-IP for A/AAAA, DoH for the rest — Cloudflare by default, editable) and home/local domains resolved directly.
 
-Steps 1 and 3 happen on the **Subscriptions** tab — one card per subscription, one tile per server, sorted by measured latency:
+Steps 1 and 3 happen on the **Subscriptions** tab — one card per subscription, with server tiles sorted by measured latency. With two or more subscriptions, open **Reorder subscriptions** to move cards up or down. KiteWrt saves the order on the router.
 
 ![The Subscriptions tab: a subscription card listing eight server tiles by country with their latencies, the active one outlined, and Fastest / Test / Refresh / Rename / Delete actions](./docs/images/subscriptions-dark.png)
 

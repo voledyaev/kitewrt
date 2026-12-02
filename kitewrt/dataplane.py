@@ -1325,9 +1325,16 @@ def _structural_key(cfg: dict[str, Any]) -> str:
     routes to the live Clash switch instead of a process restart.
     """
     c = copy.deepcopy(cfg)
-    for ob in c.get("outbounds", []):
+    outbounds = c.get("outbounds", [])
+    for ob in outbounds:
         if ob.get("type") == "selector":
+            if ob.get("tag") == SELECTOR_TAG and ob.get("default"):
+                ob["outbounds"] = sorted(ob.get("outbounds", []))
             ob["default"] = ""
+    # Generated routes have an explicit final outbound. Card order changes
+    # the enumeration of tagged outbounds, including in older on-disk configs.
+    if c.get("route", {}).get("final"):
+        outbounds.sort(key=lambda outbound: outbound.get("tag", ""))
     return json.dumps(c, sort_keys=True)
 
 
