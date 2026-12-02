@@ -619,6 +619,21 @@ async def test_ensure_materialized_noop_when_config_current(tmp_path):
     assert clash.selects == []  # no reload → no re-select
 
 
+@pytest.mark.parametrize("vpn_on", [False, True])
+async def test_materialize_after_subscription_reorder_keeps_running_config(tmp_path, vpn_on):
+    snap = _data(vpn_on=vpn_on)
+    snap.subscriptions.append(snap.subscriptions[0].model_copy(update={"id": "sub-2"}))
+    _seed_disk(tmp_path, snap)
+    snap.subscriptions.reverse()
+    svc, clash = FakeService(running=True), FakeClash()
+
+    ok, _ = await _plane(svc, clash, tmp_path).ensure_materialized(snap)
+
+    assert ok
+    assert svc.reloads == 0
+    assert clash.selects == []
+
+
 async def test_ensure_materialized_reloads_when_servers_stale(tmp_path):
     import json
 

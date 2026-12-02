@@ -1,4 +1,4 @@
-"""Subscription CRUD: add / delete / refresh / rename."""
+"""Subscription CRUD: add / delete / refresh / rename / reorder."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from kitewrt.schemas import (
     MAX_LABEL_LEN,
     AddSubscriptionReq,
     PatchSubscriptionReq,
+    ReorderSubscriptionsReq,
     state_payload,
 )
 from kitewrt.state import ActiveServerRef, Data
@@ -159,6 +160,18 @@ async def auto_select_server(
         d.applying = True
 
     return state_payload(await commit_and_signal(state, pipeline, mutate))
+
+
+@router.put("/order")
+async def reorder_subscriptions(req: ReorderSubscriptionsReq, state: StateDep) -> dict[str, Any]:
+    def mutate(d: Data) -> None:
+        # Validate against current membership under the same lock as the write.
+        by_id = {sub.id: sub for sub in d.subscriptions}
+        if len(req.ids) != len(d.subscriptions) or set(req.ids) != by_id.keys():
+            raise HTTPException(409, "subscription list changed; refresh and try again")
+        d.subscriptions = [by_id[sub_id] for sub_id in req.ids]
+
+    return state_payload(await state.update(mutate))
 
 
 @router.patch("/{sub_id}")

@@ -91,6 +91,17 @@ class AddSubscriptionReq(BaseModel):
         return v
 
 
+class ReorderSubscriptionsReq(BaseModel):
+    ids: list[str]
+
+    @field_validator("ids")
+    @classmethod
+    def _unique_ids(cls, ids: list[str]) -> list[str]:
+        if len(set(ids)) != len(ids):
+            raise ValueError("subscription IDs must be unique")
+        return ids
+
+
 class PatchSubscriptionReq(BaseModel):
     label: str = ""
 

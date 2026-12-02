@@ -65,6 +65,8 @@ export const api = {
 
   addSubscription: (label: string, source: string) =>
     req<AppState>('POST', '/api/subscriptions', { label, source }),
+  reorderSubscriptions: (ids: string[]) =>
+    req<AppState>('PUT', '/api/subscriptions/order', { ids }),
   refreshSubscription: (id: string) =>
     req<AppState>('POST', `/api/subscriptions/${enc(id)}/refresh`),
   testSubscription: (id: string) => req<AppState>('POST', `/api/subscriptions/${enc(id)}/test`),

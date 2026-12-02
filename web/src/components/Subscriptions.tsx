@@ -500,12 +500,69 @@ export function AddSubscriptionForm({ onDone }: { onDone?: () => void }) {
   );
 }
 
+function SubscriptionOrder({ subscriptions }: { subscriptions: Subscription[] }) {
+  const { run, busy } = useStore();
+  const [announcement, setAnnouncement] = useState("");
+
+  async function move(index: number, step: number, button: HTMLButtonElement) {
+    const next = index + step;
+    if (busy || next < 0 || next >= subscriptions.length) return;
+    const ids = subscriptions.map((sub) => sub.id);
+    [ids[index], ids[next]] = [ids[next], ids[index]];
+    const { ok } = await run(() => api.reorderSubscriptions(ids));
+    if (ok) {
+      setAnnouncement(`⁨${subscriptions[index].label}⁩ moved to position ${next + 1} of ${ids.length}.`);
+      // A keyed row can lose focus when React moves its DOM node. Keep
+      // keyboard users on the same subscription without stealing focus if
+      // they tabbed elsewhere while the request was in flight.
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body && button.isConnected) button.focus();
+      });
+    }
+  }
+
+  return (
+    <details className="rounded-box border border-base-300 bg-base-200">
+      <summary className="lbl cursor-pointer px-4 py-3 txt-muted hover:text-base-content">
+        reorder subscriptions
+      </summary>
+      <ol className="mx-4 mb-3 divide-y divide-base-300">
+        {subscriptions.map((sub, index) => (
+          <li key={sub.id} className="flex items-center gap-2 py-1">
+            <span aria-hidden className="tnum text-meta txt-faint">{index + 1}.</span>
+            <bdi className="min-w-0 flex-1 break-words text-body">{sub.label}</bdi>
+            {([-1, 1] as const).map((step) => {
+              const action = step === -1 ? "move up" : "move down";
+              const boundary = index + step < 0 || index + step >= subscriptions.length;
+              return (
+                <button
+                  key={step}
+                  type="button"
+                  aria-label={`${action}: ⁨${sub.label}⁩`}
+                  aria-disabled={busy || boundary}
+                  tabIndex={boundary ? -1 : undefined}
+                  onClick={(event) => move(index, step, event.currentTarget)}
+                  className="lbl min-h-9 shrink-0 rounded-field border border-base-content/25 px-2 txt-muted enabled:hover:text-base-content aria-disabled:opacity-50"
+                >
+                  {action}
+                </button>
+              );
+            })}
+          </li>
+        ))}
+      </ol>
+      <span className="sr-only" role="status">{announcement}</span>
+    </details>
+  );
+}
+
 export function SubscriptionsSection() {
   const { state } = useStore();
   const [adding, setAdding] = useState(false);
   if (!state) return null;
   return (
     <div className="space-y-3.5">
+      {state.subscriptions.length > 1 && <SubscriptionOrder subscriptions={state.subscriptions} />}
       {state.subscriptions.map((sub) => (
         <SubscriptionCard key={sub.id} sub={sub} />
       ))}
