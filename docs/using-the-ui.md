@@ -30,6 +30,14 @@ error. Use **Retry VPN off** to release any remaining forwarding guards.
 
 ![Dashboard showing a missing LAN capture with the VPN requested](./images/dashboard-leaking-dark.png)
 
+When a provider removes the selected server, **Server missing** means LAN internet
+is blocked. Refresh the subscription to check for its return, select another server,
+or turn the VPN off. Deleting the selected subscription also leaves the VPN setting
+unchanged. **LAN blocked** indicates that KiteWrt could not verify the selected
+server. Forwarding resumes after verification succeeds. The router can retry an
+HTTPS subscription refresh directly if the proxy path fails, so the provider can
+see the router’s WAN address for that request.
+
 **Router reachability** checks external sites from the router. With VPN on it
 uses the local proxy and its routing rules. With VPN off it tests the direct
 route. A time in milliseconds means the site returned the expected HTTP status.

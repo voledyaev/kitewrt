@@ -274,8 +274,16 @@ releases this policy along with the capture and managed listener.
 **Guard coverage.** The independent table survives ordinary fw3/fw4 reloads
 and restarts. A router-wide `fw4 flush` explicitly deletes third-party tables
 too. Vendor fast paths may also carry an already accelerated connection from
-before On until its binding expires. KiteWrt preserves existing acceleration
-settings and does not flush conntrack. The isolated Linux packet check in
+before On until its binding expires. On loss of the selected exit KiteWrt closes
+both forwarded and intercepted LAN traffic and evicts connections marked by
+Linux flow offload. On a GL-MT6000 with the vendor mtkhnat driver, KiteWrt
+also flushes each active hardware flow table after installing the deny rules.
+On firmware 4.11.2 a Wi-Fi download on a direct exception continued through
+an upstream outage with the Linux guard alone. After hardware eviction the
+same test delivered zero more bytes, new connections failed, and the router
+could refresh a subscription. Firmware acceleration settings were preserved.
+Other vendor fast paths require target-specific verification. The router's own outbound connections remain
+available for recovery. The isolated Linux packet check in
 `scripts/check_egress_guard.sh` exercises both iptables backends, fw4 table
 replacement, client DNS, explicit endpoint bypass and IPv4/IPv6 after Off.
 Hardware flow offload requires a separate target-device test.
@@ -284,7 +292,7 @@ A node switch can use the live Clash selector. Off stops the process; On
 starts it again with the current settings. The
 route-independent boot kill-switch (`FORWARD` DROP, comment
 `kitewrt-boot-killswitch`) covers startup until a fresh successful apply,
-the intended selector and capture are confirmed. Router-origin NTP/DNS and
+the intended selector, capture and an HTTPS test through the named outbound are confirmed. Router-origin NTP/DNS and
 the UI remain available. VPN off releases it; VPN-on cancellation retains it
 for the independent guard to supervise.
 

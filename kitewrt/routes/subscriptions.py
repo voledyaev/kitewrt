@@ -25,7 +25,7 @@ from kitewrt.schemas import (
     ReorderSubscriptionsReq,
     state_payload,
 )
-from kitewrt.state import ActiveServerRef, Data
+from kitewrt.state import ActiveServerRef, Data, PingResult, now_iso
 from kitewrt.subscriptions import fetch_and_parse
 from kitewrt.vless import (
     NODE_SCHEMES,
@@ -58,15 +58,13 @@ async def add_subscription(
 async def delete_subscription(
     sub_id: str, state: StateDep, pipeline: PipelineDep
 ) -> dict[str, Any]:
-    if not state.has_subscription(sub_id):
-        raise HTTPException(404, f"unknown subscription: {sub_id!r}")
-    prev = state.snapshot()
-    affected = prev.active_server is not None and prev.active_server.subscription_id == sub_id
-    await state.delete_subscription(sub_id)
-    # Only trigger apply when deletion actually changes runtime state.
-    if affected:
-        await commit_and_signal(state, pipeline, _mark_applying)
-    return state_payload(state.snapshot())
+    try:
+        snap, selected = await state.delete_subscription(sub_id)
+    except KeyError:
+        raise HTTPException(404, f"unknown subscription: {sub_id!r}") from None
+    if selected:
+        pipeline.signal()
+    return state_payload(snap)
 
 
 @router.post("/{sub_id}/refresh")
@@ -74,19 +72,19 @@ async def refresh_subscription(
     sub_id: str, state: StateDep, fetcher: FetcherDep, pipeline: PipelineDep
 ) -> dict[str, Any]:
     snap = state.snapshot()
-    source = next((s.source for s in snap.subscriptions if s.id == sub_id), None)
-    if source is None:
+    sub = next((s for s in snap.subscriptions if s.id == sub_id), None)
+    if sub is None:
         raise HTTPException(404, f"unknown subscription: {sub_id!r}")
-    servers = await _fetch_and_parse(fetcher, source)
+    servers = await _fetch_and_parse(fetcher, sub.source, refresh_vpn_on=snap.vpn_on)
     if not servers:
         raise HTTPException(400, "no usable servers in subscription")
-    was_active_here = (
-        snap.active_server is not None and snap.active_server.subscription_id == sub_id
-    )
-    await state.replace_subscription_servers(sub_id, servers)
-    if was_active_here:
-        await commit_and_signal(state, pipeline, _mark_applying)
-    return state_payload(state.snapshot())
+    try:
+        snap, selected = await state.replace_subscription_servers(sub_id, servers, expected=sub)
+    except (KeyError, ValueError):
+        raise HTTPException(409, "subscription changed while refreshing; try again") from None
+    if selected:
+        pipeline.signal()
+    return state_payload(snap)
 
 
 async def _delay_test_all(
@@ -146,19 +144,34 @@ async def auto_select_server(
     Deliberately does NOT touch vpn_on — the existing on/off state decides
     whether the pick goes live now or is just remembered for the next on.
     """
+    before = state.snapshot()
+    revision = state.egress_revision
+    tested = next((s for s in before.subscriptions if s.id == sub_id), None)
     results = await _delay_test_all(sub_id, state, clash, dataplane)
-    # Persist the badges first so the UI reflects what we measured even if no
-    # node passed (the user sees every server marked down, not a bare error).
-    await state.merge_pings(results)
     best = pick_fastest(results)
-    if best is None:
-        raise HTTPException(502, "no server passed the delay test (is sing-box running?)")
 
     def mutate(d: Data) -> None:
-        d.active_server = ActiveServerRef(subscription_id=sub_id, server_id=best)
-        d.applying = True
+        current = next((s for s in d.subscriptions if s.id == sub_id), None)
+        if (
+            current is None
+            or tested is None
+            or current.servers != tested.servers
+            or current.source != tested.source
+            or revision != state.egress_revision
+        ):
+            raise HTTPException(
+                409, "subscription or VPN state changed during the delay test; try again"
+            )
+        at = now_iso()
+        d.pings.update({sid: PingResult(ms=ms, at=at) for sid, ms in results.items()})
+        if best is not None:
+            d.active_server = ActiveServerRef(subscription_id=sub_id, server_id=best)
+            d.applying = True
 
-    return state_payload(await commit_and_signal(state, pipeline, mutate))
+    snap = await commit_and_signal(state, pipeline, mutate, signal=best is not None)
+    if best is None:
+        raise HTTPException(502, "no server passed the delay test (is sing-box running?)")
+    return state_payload(snap)
 
 
 @router.put("/order")
@@ -190,11 +203,13 @@ async def patch_subscription(
 # --- Helpers ----------------------------------------------------------------
 
 
-async def _fetch_and_parse(fetcher: httpx.AsyncClient, source: str) -> list[Server]:
+async def _fetch_and_parse(
+    fetcher: httpx.AsyncClient, source: str, *, refresh_vpn_on: bool | None = None
+) -> list[Server]:
     """Fetch + parse a subscription source, translating the service layer's
     domain errors into HTTP status codes (502 fetch, 400 parse)."""
     try:
-        return await fetch_and_parse(fetcher, source)
+        return await fetch_and_parse(fetcher, source, refresh_vpn_on=refresh_vpn_on)
     except FetchError as exc:
         raise HTTPException(502, str(exc)) from exc
     except VlessParseError as exc:
@@ -219,7 +234,3 @@ def _derive_label(source: str) -> str:
         except VlessParseError:
             return "proxy link"
     return (urlparse(s).netloc or "Subscription")[:MAX_LABEL_LEN]
-
-
-def _mark_applying(d: Data) -> None:
-    d.applying = True

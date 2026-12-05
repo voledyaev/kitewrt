@@ -148,7 +148,7 @@ async def test_delete_subscription_clears_active_when_affected(state):
     await state.delete_subscription(sub_id)
     snap = state.snapshot()
     assert snap.active_server is None
-    assert snap.vpn_on is False
+    assert snap.vpn_on is True
     assert snap.subscriptions == []
 
 
@@ -168,7 +168,7 @@ async def test_delete_subscription_keeps_active_when_unrelated(state):
     assert snap.vpn_on is True
 
 
-async def test_replace_subscription_servers_clears_active_when_server_gone(state):
+async def test_replace_subscription_servers_remembers_active_when_server_gone(state):
     sub_id = await add_sub(state, "Foo", "x", [make_server("old:443")])
 
     def mutate(d: Data) -> None:
@@ -178,8 +178,9 @@ async def test_replace_subscription_servers_clears_active_when_server_gone(state
     await state.update(mutate)
     await state.replace_subscription_servers(sub_id, [make_server("new:443")])
     snap = state.snapshot()
-    assert snap.active_server is None
-    assert snap.vpn_on is False
+    assert snap.active_server == ActiveServerRef(subscription_id=sub_id, server_id="old:443")
+    assert state.active_server() is None
+    assert snap.vpn_on is True
 
 
 async def test_replace_subscription_servers_keeps_active_when_still_present(state):

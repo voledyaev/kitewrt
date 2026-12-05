@@ -354,7 +354,7 @@ function replay(
       applyingSince: t.applyingSince ?? null,
       now: t.at,
     });
-    if (firstAlarmAt == null && proxyDownDwellElapsed(evidence, t.at)) firstAlarmAt = t.at;
+    if (firstAlarmAt == null && proxyDownDwellElapsed(evidence)) firstAlarmAt = t.at;
   }
   return { firstAlarmAt, evidence };
 }
@@ -369,6 +369,18 @@ function silence(count: number, every: number, from = 0, extra = {}) {
 }
 
 describe("the black-hole dwell", () => {
+  it("counts a cached sample once and discards expired controller evidence", () => {
+    let ev: ProxyDownEvidence | null = null;
+    for (let second = 0; second <= 10; second += 2) {
+      ev = trackProxyDown(ev, {frame: {available: false, sample_id: 1, sample_age_s: second},
+        vpnOn: true, applying: false, applyingSince: null, now: second * 1000});
+    }
+    expect(ev?.frames).toBe(1);
+    expect(proxyDownDwellElapsed(ev)).toBe(false);
+    expect(trackProxyDown(ev, {frame: {available: false, sample_id: 1, sample_age_s: 300},
+      vpnOn: true, applying: false, applyingSince: null, now: 300_000})).toBeNull();
+  });
+
   it("needs the seconds: five frames one second apart are not enough", () => {
     const { firstAlarmAt, evidence } = replay(silence(PROXY_DOWN_MIN_FRAMES, 1_000));
     expect(evidence?.frames).toBe(PROXY_DOWN_MIN_FRAMES);
@@ -381,7 +393,7 @@ describe("the black-hole dwell", () => {
     // daemon, a suspended tab, a slept laptop, a forward clock jump), then one
     // more frame — a dwell satisfied with no evidence in between.
     const { firstAlarmAt, evidence } = replay(silence(2, 25_000));
-    expect(evidence).toEqual({ since: 0, frames: 2 });
+    expect(evidence).toEqual({ since: 0, last: 25_000, frames: 2 });
     expect(25_000).toBeGreaterThan(PROXY_DOWN_AFTER_MS); // the seconds ARE satisfied
     expect(firstAlarmAt).toBeNull(); // and it still must not fire
   });
@@ -494,7 +506,7 @@ describe("`applying` may hide the alarm for a while, and not forever", () => {
       applyingSince: null,
       now: 0,
     });
-    expect(ev).toEqual({ since: 0, frames: 1 });
+    expect(ev).toEqual({ since: 0, last: 0, frames: 1 });
   });
 
   it("leaves room for a real apply — tens of seconds, not tens of minutes", () => {
@@ -571,4 +583,18 @@ describe("mayShowOnboarding", () => {
     expect(h.action?.kind).toBe("stop");
     expect(mayShowOnboarding(false, h.level)).toBe(false);
   });
+});
+
+
+describe("closed LAN after server loss", () => {
+  for (const [serverError, code] of [
+    ["Selected server is missing; LAN internet is blocked", "SERVER MISSING"],
+    ["The selected server failed its reachability probe. Try again or select another server.", "LAN BLOCKED"],
+  ]) {
+    it(`reports ${code} even when the previous capture is still installed`, () => {
+      const reading = health({ vpnOn: true, capture: true, ageMs: 0, proxyDown: false, serverError });
+      expect(reading.code).toBe(code);
+      expect(reading.covered).toBe(false);
+    });
+  }
 });

@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "./api";
-import { trackProxyDown, type ProxyDownEvidence } from "./health";
+import { PROXY_DOWN_AFTER_MS, trackProxyDown, type ProxyDownEvidence } from "./health";
 import type { AppState, MetricsFrame } from "./types";
 
 interface Store {
@@ -116,6 +116,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // chart doesn't flicker empty on a transient reconnect.
     if (!delivered) {
       setMetrics((prev) => ({ ...prev, available: false }));
+      return;
+    }
+    if ((delivered.sample_age_s ?? 0) * 1000 > PROXY_DOWN_AFTER_MS) {
+      // The watchdog may still be recording firewall observations while the
+      // metrics pump stalls. Keep that independent reading, retire old rates.
+      setMetrics({ available: false, history: [], received_at: now,
+        capture: delivered.capture, capture_age_s: delivered.capture_age_s });
       return;
     }
     if (!delivered.available) {

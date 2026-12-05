@@ -249,8 +249,13 @@ healthy nodes read "down".
 *Refresh* or a background pump fires: `api._subscription_refresh_pump` re-fetches
 every fetchable subscription every ~6 h. The refresh is best-effort — a failed
 source keeps its old server list (a stale list beats an empty one) — and only
-nudges the data plane when it touched the *active* subscription, so a background
-refresh never disrupts the running VPN.
+signals the data plane for the subscription selected when the new list is committed.
+If the provider drops the selected server, the original selection and VPN intent persist.
+LAN internet is blocked until that server returns, the user selects another, or
+the user switches VPN off. Explicit deletion clears the selection and preserves VPN intent.
+For an HTTPS subscription refresh, a transport failure can trigger a router-origin
+direct retry with local address validation. HTTP responses and parse failures do
+not trigger this retry.
 
 ### Frontend — `web/` (source) → `kitewrt/static/` (built)
 
@@ -282,8 +287,12 @@ Every 30 s it reads the capture state first and publishes it, so the UI can tell
 healthy (process up **and** Clash API responding — a wedged-but-alive sing-box
 counts as down) and `vpn_on`, it re-asserts the capture, re-asserts the selector
 if sing-box drifted off the intended outbound, and delay-probes the active node's
-real exit path. After two consecutive down ticks (debounce) it restarts via the
-service. procd's `respawn` also covers hard crashes; the watchdog adds the
+real exit path. Failure of both HTTPS targets (or inability to verify the
+selected node) closes a separate nftables guard for intercepted and forwarded
+LAN traffic. Router OUTPUT remains available for recovering subscriptions and
+testing alternatives. A successful named-outbound check with the same routing
+revision can release the guard. Process failure triggers a restart after two
+consecutive down ticks. procd's `respawn` also covers hard crashes; the watchdog adds the
 wedged-control-plane case, the flushed-capture case and the
 selector-on-the-wrong-outbound case.
 

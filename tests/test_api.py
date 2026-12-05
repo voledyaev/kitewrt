@@ -527,7 +527,7 @@ async def test_delete_subscription_clears_active_when_affected(setup):
     body = r.json()
     assert body["subscriptions"] == []
     assert body["active_server"] is None
-    assert body["vpn_on"] is False
+    assert body["vpn_on"] is True
     assert pipeline.signals == 1  # apply triggered (affected active server)
 
 

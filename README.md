@@ -126,6 +126,17 @@ It also scrubs the generated sing-box config down to a credential-free one, remo
 - [docs/development.md](./docs/development.md) — tests, the web build, CI, project layout
 - [examples/rules-example.json](./examples/rules-example.json) — annotated routing-rules example
 
+## If the selected server disappears or stops responding
+
+With VPN On, a refreshed subscription can remove the selected node without
+changing the switch. KiteWrt remembers the selection and holds LAN internet
+access. The router can still fetch subscription updates and test other nodes.
+Choose a working server, restore the selected one, or explicitly turn VPN off.
+Before reopening the LAN KiteWrt verifies an HTTPS connection through the
+selected outbound. The watchdog repeats this check during use (normally every
+30 seconds); direct routing exceptions close when it detects the outage.
+A firmware reboot before KiteWrt starts is outside this runtime guarantee.
+
 ## Switching the VPN off
 
 Off stops the managed sing-box process and removes LAN interception. Devices

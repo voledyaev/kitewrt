@@ -228,3 +228,18 @@ def test_sing_box_back_but_daemon_dead_does_not_claim_the_lan_is_offline(rig, tm
     assert "singbox restart" in calls
     assert "ssd" not in calls and "-F kitewrt_tproxy" not in calls
     assert "carrying the LAN" in r.event()
+
+
+def test_emergency_off_reports_failure_when_iptables_is_unreadable(tmp_path):
+    r = Rig(tmp_path, vpn_on=False, recover_ok=False)
+    _exe(tmp_path / "bin" / "iptables", "exit 4")
+    result = subprocess.run(["sh", str(GUARD), "--release"], env=r.env, timeout=5)
+    assert result.returncode != 0
+    assert "delete table inet kitewrt_outage" not in r.log.read_text()
+
+
+def test_emergency_off_removes_outage_table(rig):
+    r = rig(vpn_on=True, recover_ok=False)
+    result = _cgi(r, REQUEST_METHOD="POST", HTTP_ORIGIN="http://192.168.8.1:8088")
+    assert "LAN cleanup completed" in result.stdout
+    assert "delete table inet kitewrt_outage" in r.log.read_text()

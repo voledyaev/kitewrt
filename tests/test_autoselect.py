@@ -164,6 +164,28 @@ async def test_auto_select_switches_to_fastest_and_signals(tmp_path):
     assert pipeline.signals == 1  # the live selector switch
 
 
+async def test_auto_select_discards_results_for_removed_subscription(tmp_path):
+    state = State(tmp_path / "s.json")
+    sub_id, ids = await _seed(state, 1)
+    pipeline = FakePipeline()
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    class SlowClash:
+        async def delay(self, *args, **kwargs):
+            started.set()
+            await resume.wait()
+            return 10
+
+    async with _client(state, pipeline, SlowClash()) as c:
+        pending = asyncio.create_task(c.post(f"/api/subscriptions/{sub_id}/auto-select"))
+        await asyncio.wait_for(started.wait(), 1)
+        assert (await c.delete(f"/api/subscriptions/{sub_id}")).status_code == 200
+        resume.set()
+        assert (await pending).status_code == 409
+    assert state.snapshot().active_server is None and pipeline.signals == 0
+    assert ids[0] not in state.snapshot().pings
+
+
 async def test_auto_select_materializes_before_testing(tmp_path):
     # With a data plane wired, the route must materialize (ensure outbounds are
     # live) before delay-testing, so a just-added sub still works.

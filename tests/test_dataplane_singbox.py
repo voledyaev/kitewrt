@@ -21,6 +21,7 @@ _ECHO = object()
 
 class FakeService:
     capture_enabled = False
+    config_ready = True
     prepare_on = SingBoxService.prepare_on
 
     def __init__(self, running=False):
@@ -132,6 +133,11 @@ class FakeClash:
         # The post-reload confirm reads this back; echo the last selection so a
         # successful select() confirms on the first iteration.
         return self.selects[-1][1] if self.selects else ""
+
+    async def probe_delay(self, name, **kwargs):
+        from kitewrt.singbox.clash import DelayProbe
+
+        return DelayProbe(True, 12)
 
     async def proxies(self):
         # Readiness poll after a reload sees all outbounds present immediately.

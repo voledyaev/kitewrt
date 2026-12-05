@@ -144,3 +144,22 @@ def test_capture_age_lets_the_ui_spot_a_stale_reading():
     store.set_capture(True)
     age = store.mark_unavailable({})["capture_age_s"]
     assert age is not None and age < 1.0  # fresh
+
+
+def test_cached_frame_separates_sample_age_from_watchdog_reading(monkeypatch):
+    from kitewrt import metrics_store
+
+    now = 100.0
+    monkeypatch.setattr(metrics_store.time, "monotonic", lambda: now)
+    store = MetricsStore()
+    store.set_capture(True)
+    original = store.update(_summary())
+    now += 300
+    cached = store.latest_frame()
+    assert cached["sample_id"] == original["sample_id"]
+    assert cached["capture_age_s"] == cached["sample_age_s"] == 300
+    store.set_capture(False)
+    latest = store.latest_frame()
+    assert latest["capture"] is False and latest["capture_age_s"] == 0
+    assert latest["sample_age_s"] == 300
+    assert original["capture"] is True and original["capture_age_s"] == 0

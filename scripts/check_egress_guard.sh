@@ -109,7 +109,48 @@ wait "$sender"
 for name in blocked4 blocked6 dns4 dns6; do test "$(count "$name")" -eq "$(cat "$work/$name")"; done
 # Both UDP and TCP make it to the explicitly bypassed endpoint on each iteration.
 test "$(count direct4)" -ge "$(( $(cat "$work/direct4") + 200 ))"
+# An outage closes the direct exception, captured traffic and local client
+# DNS, and still allows the router's own node diagnostics and LAN UI.
+nft -f - <<'NFT'
+table inet outage_witness {
+    counter captured { }
+    counter admin { }
+    chain input {
+        type filter hook input priority 20; policy accept;
+        udp dport 5204 counter name captured
+        udp dport 5205 counter name admin
+    }
+}
+NFT
+iptables-legacy -t mangle -A PREROUTING -i lan -p udp --dport 5204 -j MARK --set-mark 0x2023
+local_packets() {
+    ip netns exec lan python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b"probe",("192.0.2.1",5204)); s.sendto(b"ui",("192.0.2.1",5205))'
+}
+local_count() { nft list counter inet outage_witness "$1" | awk '/packets /{print $2}'; }
+local_packets
+test "$(local_count captured)" -eq 1
+test "$(local_count admin)" -eq 1
+python3 -c 'import asyncio; from kitewrt import egress_guard as g; assert asyncio.run(g.block_lan()); assert asyncio.run(g.block_lan())'
+direct_before=$(count direct4)
+for name in blocked4 blocked6 dns4 dns6; do count "$name" >"$work/$name"; done
+traffic 5
+local_packets
+test "$(local_count captured)" -eq 1
+test "$(local_count admin)" -eq 2
+for backend in iptables-legacy iptables-nft; do "$backend" -t mangle -F; done
+nft add table inet fw4
+nft delete table inet fw4
+traffic 5
+for name in blocked4 blocked6 dns4 dns6; do test "$(count "$name")" -eq "$(cat "$work/$name")"; done
+test "$(count direct4)" -eq "$direct_before"
+python3 -c 'import socket; socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b"node-probe",("198.51.100.3",9999))'
+test "$(count direct4)" -eq "$((direct_before + 1))"
+python3 -c 'import asyncio; from kitewrt import egress_guard as g; assert asyncio.run(g.unblock_lan()); assert asyncio.run(g.unblock_lan())'
+traffic 5
+test "$(count direct4)" -gt "$((direct_before + 1))"
+test "$(count blocked4)" -eq "$(cat "$work/blocked4")"
+python3 -c 'import asyncio; from kitewrt import egress_guard as g; assert asyncio.run(g.block_lan())'
 python3 -c 'import asyncio; from kitewrt import egress_guard as g; assert asyncio.run(g.release()); assert asyncio.run(g.release())'
 traffic 5
 for name in blocked4 blocked6 dns4 dns6; do test "$(count "$name")" -gt "$(cat "$work/$name")"; done
-echo "PASS: zero unintended WAN/DNS packets across resets; explicit TCP/UDP bypass and direct IPv4/IPv6 after Off"
+echo "PASS: zero unintended WAN/DNS packets across resets; outage closes bypass/marked input and preserves admin/output; healthy bypass and Off restored"

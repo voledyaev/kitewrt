@@ -16,6 +16,8 @@ from tests.test_dataplane_singbox import FakeClash, FakeService, _data, _server
 
 @pytest.fixture(autouse=True)
 def no_real_firewall(monkeypatch):
+    monkeypatch.setattr(egress_guard, "block_lan", AsyncMock(return_value=True))
+    monkeypatch.setattr(egress_guard, "unblock_lan", AsyncMock(return_value=True))
     monkeypatch.setattr(egress_guard, "hold", AsyncMock(return_value=True))
     monkeypatch.setattr(killswitch, "sweep", AsyncMock(return_value=True))
     monkeypatch.setattr(killswitch, "prepare_boot", AsyncMock(return_value=True))
@@ -519,3 +521,97 @@ async def test_rollback_copy_read_io_error_still_aborts_promotion(tmp_path):
     ok, msg = await plane.apply(state.snapshot())
     assert not ok and "backup config failed" in msg
     assert service.reloads == 0 and path.read_bytes() == old
+
+
+async def test_probe_failure_blocks_lan_until_one_exit_target_succeeds(tmp_path):
+    from kitewrt.singbox.clash import DelayProbe
+
+    state = await configured_state(tmp_path, vpn_on=True)
+    service, clash = FakeService(running=True), FakeClash()
+    service.capture_enabled = True
+    plane = plane_for(tmp_path, state, service, clash)
+    clash.probe_delay = AsyncMock(
+        side_effect=[
+            DelayProbe(False),
+            DelayProbe(None),
+            DelayProbe(False),
+            DelayProbe(True, 37),
+        ]
+    )
+    ok, detail = await plane.apply(state.snapshot())
+    assert not ok and detail == dataplane._NODE_UNREACHABLE_MSG
+    assert service.config_ready and state.snapshot().vpn_on
+    egress_guard.block_lan.assert_awaited()
+    egress_guard.unblock_lan.assert_not_awaited()
+    killswitch.release_reload.assert_not_awaited()
+    deps = dataplane.SingBoxWatchdogDeps(state, service, clash)
+    assert await deps.ensure_capture()
+    assert await deps.active_reachable() is True
+    egress_guard.unblock_lan.assert_awaited_once()
+    assert all(
+        call.args == (active_tag(state.snapshot()),) for call in clash.probe_delay.await_args_list
+    )
+    assert len({call.kwargs["url"] for call in clash.probe_delay.await_args_list}) == 2
+
+
+async def test_missing_node_keeps_on_and_allows_materializing_alternatives(tmp_path):
+    state = await configured_state(tmp_path, vpn_on=True)
+    old = state.snapshot().active_server
+    await state.update(lambda d: d.subscriptions[0].servers.clear())
+    await state.update(lambda d: d.subscriptions[0].servers.append(_server("other.example", 443)))
+    service, clash = FakeService(), FakeClash()
+    service.capture_enabled = True
+    plane = plane_for(tmp_path, state, service, clash)
+    assert await plane.apply(state.snapshot()) == (False, dataplane._MISSING_NODE_MSG)
+    assert state.snapshot().vpn_on and state.snapshot().active_server == old
+    assert await plane.ensure_materialized(state.snapshot()) == (True, "")
+    deps = dataplane.SingBoxWatchdogDeps(state, service, clash)
+    assert await deps.awaiting_configuration()
+    assert not service.stops
+    egress_guard.unblock_lan.assert_not_awaited()
+    killswitch.release_reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["switch", "credentials"])
+async def test_change_while_exit_probe_is_pending_cannot_open_lan(tmp_path, change):
+    from kitewrt.singbox.clash import DelayProbe
+
+    servers = [_server(), _server("new.example", 443)]
+    state = await configured_state(tmp_path, vpn_on=True, servers=servers)
+    service, clash = FakeService(running=True), FakeClash()
+    service.capture_enabled = True
+    plane = plane_for(tmp_path, state, service, clash)
+
+    async def change_node(*args, **kwargs):
+        if change == "switch":
+            await state.update(lambda d: setattr(d.active_server, "server_id", servers[1].id))
+        else:
+
+            def rotate(d):
+                nodes = d.subscriptions[0].servers
+                nodes[0] = nodes[0].model_copy(update={"uuid": "rotated"})
+
+            await state.update(rotate)
+        return DelayProbe(True, 1)
+
+    clash.probe_delay = change_node
+    ok, message = await plane.apply(state.snapshot())
+    assert not ok and "intent changed" in message
+    egress_guard.unblock_lan.assert_not_awaited()
+
+
+async def test_failed_config_cannot_reopen_after_old_proxy_answers(tmp_path):
+    state = await configured_state(tmp_path, vpn_on=True)
+    service, clash = FakeService(), FakeClash()
+    service.capture_enabled = True
+    service.check_result = False, "invalid config"
+    await clash.select(SELECTOR_TAG, active_tag(state.snapshot()))
+    plane = plane_for(tmp_path, state, service, clash)
+    assert not (await plane.apply(state.snapshot()))[0]
+    retries = []
+    deps = dataplane.SingBoxWatchdogDeps(
+        state, service, clash, retry_apply=lambda: retries.append(1)
+    )
+    assert await deps.awaiting_configuration()
+    assert retries == [1]
+    egress_guard.unblock_lan.assert_not_awaited()

@@ -77,7 +77,7 @@ reload_guarded() {
 }
 
 protected() {
-    boot_guarded || reload_guarded ||
+    boot_guarded || reload_guarded || nft list chain inet kitewrt_outage forward >/dev/null 2>&1 ||
         { ! hooked && nft list chain inet kitewrt_guard forward >/dev/null 2>&1; }
 }
 
@@ -108,7 +108,8 @@ release_boot_guards() {
     done
     # Older builds used a per-WAN guard. Parse only its canonical exact rule;
     # never evaluate shell text or delete by index (firmware may reorder it).
-    iptables -w 5 -S FORWARD 2>/dev/null | (
+    dump=$(iptables -w 5 -S FORWARD 2>/dev/null) || return 1
+    printf '%s\n' "$dump" | (
         set -f
         while IFS= read -r line; do
             set -- $line
@@ -116,9 +117,12 @@ release_boot_guards() {
             [ "$1 $2 $3 $5 $6 $7 $9 ${10}" = '-A FORWARD -o -m comment --comment -j DROP' ] || continue
             case "$8" in kitewrt-killswitch|'"kitewrt-killswitch"') ;; *) continue;; esac
             case "$4" in ''|*[!a-zA-Z0-9_.:-]*) continue;; esac
-            iptables -w 5 -D FORWARD -o "$4" -m comment --comment kitewrt-killswitch -j DROP 2>/dev/null
+            iptables -w 5 -D FORWARD -o "$4" -m comment --comment kitewrt-killswitch -j DROP 2>/dev/null || exit 1
         done
-    )
+    ) || return 1
+    dump=$(iptables -w 5 -S FORWARD 2>/dev/null) || return 1
+    ! printf '%s\n' "$dump" | grep -Eq -- \
+        "^-A FORWARD( -o [[:alnum:]_.:-]+)? -m comment --comment \"?(${BOOT_COMMENT}|kitewrt-killswitch)\"? -j DROP$"
 }
 
 release_reload_guards() {
@@ -133,16 +137,26 @@ release_reload_guards() {
         iptables -w 5 -D INPUT -i lo -p tcp -m tcp --dport 7896 -m comment --comment "$RELOAD_PROXY_COMMENT" -j DROP 2>/dev/null || break
         n=$((n + 1))
     done
+    dump=$(iptables -w 5 -S INPUT 2>/dev/null) || return 1
+    ! printf '%s\n' "$dump" | grep -Eq -- \
+        "--comment \"?(${RELOAD_COMMENT}|${RELOAD_PROXY_COMMENT})\"? .*DROP$"
 }
 
 release() {
     # Explicit off: stop procd before clearing its launch protection.
     "$INIT/singbox" stop 2>/dev/null || return 1
-    release_reload_guards
-    release_boot_guards
-    iptables -w 5 -t mangle -F "$CHAIN" 2>/dev/null
-    iptables -w 5 -t mangle -F "${CHAIN}_next" 2>/dev/null
-    printf '%s\n' 'add table inet kitewrt_guard' 'delete table inet kitewrt_guard' | nft -f /proc/self/fd/0
+    release_reload_guards || return 1
+    release_boot_guards || return 1
+    for chain in "$CHAIN" "${CHAIN}_next"; do
+        if ! iptables -w 5 -t mangle -F "$chain" 2>/dev/null; then
+            # A missing chain is already inert; contention or a read failure
+            # must leave an explicit failure for the CGI's retry button.
+            dump=$(iptables -w 5 -t mangle -S 2>/dev/null) || return 1
+            if printf '%s\n' "$dump" | grep -Fqx -- "-N $chain"; then return 1; fi
+        fi
+    done
+    printf '%s\n' 'add table inet kitewrt_guard' 'delete table inet kitewrt_guard' \
+        'add table inet kitewrt_outage' 'delete table inet kitewrt_outage' | nft -f /proc/self/fd/0
 }
 
 recover() {
@@ -188,8 +202,7 @@ button{font:inherit;padding:.6rem 1rem;border-radius:.4rem;border:1px solid #b33
 code{font-size:.9em}</style>
 <h1>KiteWrt needs recovery</h1>
 <p>The kitewrt daemon on this router stopped and could not be restarted.
-The router VPN is still set to <b>On</b>. Internet access through the router
-may be interrupted while KiteWrt recovers.</p>
+Internet access through the router may be interrupted while KiteWrt recovers.</p>
 <p>The router keeps trying to bring kitewrt back every few minutes.</p>
 <form method="post" action="/cgi-bin/vpn-off">
 <p><button type="submit">Turn VPN off and release the LAN</button></p>
@@ -254,10 +267,14 @@ if [ "${1:-}" = --launch-singbox ]; then
     [ -x "$PYTHON" ] || exit 1
     PYTHONPATH=/usr/lib/kitewrt:/usr/lib/kitewrt/vendor "$PYTHON" -c '
 import asyncio, sys
-from kitewrt.killswitch import prepare_reload
+from kitewrt.egress_guard import block_lan
+from kitewrt.killswitch import prepare_reload, readiness_lock
 if sys.version_info < (3, 11):
     sys.exit(1)
-sys.exit(0 if asyncio.run(prepare_reload(0x2023)) else 1)
+async def protect():
+    async with readiness_lock():
+        return await block_lan() and await prepare_reload(0x2023)
+sys.exit(0 if asyncio.run(protect()) else 1)
 ' || exit 1
     exec "$2" run -c "$3"
 fi
@@ -288,11 +305,11 @@ while :; do
                 strikes=0
             elif vpn_on; then
                 page_up
-            else
-                # Turned off from the page meanwhile: the LAN is released and
-                # a page saying "the VPN is on" would be false. Keep retrying.
+            elif release; then
                 paged=0
-                release
+            else
+                log "VPN off cleanup failed; keeping the recovery button available"
+                page_up
             fi
         fi
         continue
@@ -337,8 +354,13 @@ while :; do
     fi
     if ! vpn_on; then
         log "VPN is off and kitewrt cannot be brought back: releasing the LAN"
-        release
-        note "daemon down with the VPN off; the guard released the LAN"
+        if release; then
+            note "daemon down with the VPN off; the guard released the LAN"
+        else
+            log "VPN off cleanup failed; keeping the recovery button available"
+            page_up
+            paged=1
+        fi
         continue
     fi
     log "VPN is on and kitewrt cannot be brought back: holding the LAN offline, emergency page on :$UI_PORT"

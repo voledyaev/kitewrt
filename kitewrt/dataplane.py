@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from kitewrt import diag, divert, killswitch, rulesets
+from kitewrt import diag, divert, egress_guard, killswitch, rulesets
 from kitewrt.endpoints import server_addresses
 from kitewrt.rules import parse_singbox_rules
 from kitewrt.rulesets import ensure_present
@@ -121,15 +121,48 @@ class DataPlane(Protocol):
     async def ensure_materialized(self, snap: Data) -> tuple[bool, str]: ...
 
 
+async def _probe_selected_exit(clash: ClashClient, target: str) -> bool:
+    # Exercise the concrete outbound via Clash, independently of LAN filtering,
+    # split-routing rules and the loopback HTTP proxy's restart guard.
+    for url in ("https://www.gstatic.com/generate_204", "https://github.com/robots.txt"):
+        if (await clash.probe_delay(target, url=url, timeout_ms=_REACHABLE_TIMEOUT_MS)).reachable:
+            return True
+    return False
+
+
+async def _close_lan() -> bool:
+    if await egress_guard.block_lan():
+        return True
+    # Keep both paths protected even if nft refused the transaction.
+    await killswitch.prepare_boot()
+    await killswitch.prepare_reload(divert.TPROXY_MARK)
+    return False
+
+
 async def _release_ready_guards(
     state: State,
     clash: ClashClient,
     selector: str,
     capture_ready: Callable[[], Awaitable[bool]],
+    revision: int,
 ) -> tuple[bool, str]:
     """Exclude both managed restarts and procd launches while verifying readiness."""
     async with killswitch.readiness_lock():
-        return await _release_ready_guards_locked(state, clash, selector, capture_ready)
+        if state.egress_revision != revision:
+            if state.snapshot().vpn_on:
+                await _close_lan()
+            return False, "VPN intent changed before exit verification"
+        try:
+            ok, message = await _release_ready_guards_locked(
+                state, clash, selector, capture_ready, revision
+            )
+        except (Exception, asyncio.CancelledError):
+            if state.snapshot().vpn_on:
+                await _close_lan()
+            raise
+        if not ok and state.snapshot().vpn_on and not await _close_lan():
+            return False, "could not verify the LAN outage firewall"
+        return ok, message
 
 
 async def _release_ready_guards_locked(
@@ -137,10 +170,12 @@ async def _release_ready_guards_locked(
     clash: ClashClient,
     selector: str,
     capture_ready: Callable[[], Awaitable[bool]],
+    revision: int,
 ) -> tuple[bool, str]:
     for _ in range(3):
         snap = state.snapshot()
-        revision = state.egress_revision
+        if state.egress_revision != revision:
+            return False, "VPN intent changed before exit verification"
         if not snap.vpn_on:
             return False, "VPN switched off during readiness"
         target = active_tag(snap)
@@ -148,7 +183,9 @@ async def _release_ready_guards_locked(
             selected = await clash.current(selector)
         except Exception:
             return False, "selector readiness could not be confirmed; protection retained"
-        if target is None or selected != target or state.egress_revision != revision:
+        if target is None:
+            return False, _MISSING_NODE_MSG
+        if selected != target or state.egress_revision != revision:
             return False, "VPN intent changed before readiness; protection retained"
         if not await capture_ready():
             return False, "LAN capture readiness could not be confirmed; protection retained"
@@ -157,6 +194,11 @@ async def _release_ready_guards_locked(
                 await killswitch.prepare_reload(divert.TPROXY_MARK)
                 await killswitch.prepare_boot()
             return False, "VPN intent changed during capture readiness; protection retained"
+        reachable = await _probe_selected_exit(clash, target)
+        if state.egress_revision != revision:
+            return False, "VPN intent changed during exit probe; protection retained"
+        if not reachable:
+            return False, _NODE_UNREACHABLE_MSG
         # A procd launch (including automatic respawn) also installs the
         # exact-mark INPUT guard. An unchanged config takes the live-select
         # path, so it must release this only after the same confirmation.
@@ -168,7 +210,10 @@ async def _release_ready_guards_locked(
             return False, "VPN intent changed during protection cleanup; retry current state"
         if released_input and await killswitch.sweep():
             if state.egress_revision == revision:
-                return True, ""
+                if not await egress_guard.unblock_lan():
+                    return False, "LAN protection could not be released after verified exit"
+                if state.egress_revision == revision:
+                    return True, ""
             if state.snapshot().vpn_on:
                 await killswitch.prepare_reload(divert.TPROXY_MARK)
                 await killswitch.prepare_boot()
@@ -253,6 +298,8 @@ class SingBoxDataPlane:
             return await self._service.stop(
                 may_release=lambda: not self._current_snapshot(snap).vpn_on
             )
+        if active_tag(snap) is None:
+            return False, _MISSING_NODE_MSG
         # Refresh the bypass list before anything installs the capture: it is
         # rebuilt from this on every ensure_capture(), including the watchdog's.
         # The rules' bypass list plus the VPN servers themselves — see
@@ -313,14 +360,25 @@ class SingBoxDataPlane:
             # the LAN egresses unproxied — the exact failure this tool exists
             # to prevent, and invisible without an error to surface.
             return False, "LAN capture could not be installed (traffic is NOT being proxied)"
+        current = self._current_snapshot(snap)
+        if (
+            not current.vpn_on
+            or active_tag(current) is None
+            or (self._state is not None and _structural_key(self._build(current)) != key)
+        ):
+            return False, "settings changed before exit verification; retry current state"
+        # This generation is eligible for health-based recovery even if its
+        # first exit probe fails. A failed validation/rollback never reaches here.
+        self._service.config_ready = True
         return await self._finish_ready()
 
     async def _finish_ready(self) -> tuple[bool, str]:
         if self._state is None:
             return True, ""
+        revision = self._state.egress_revision
         async with self._service.op_lock():
             return await _release_ready_guards(
-                self._state, self._clash, self._selector, self._service.ensure_capture
+                self._state, self._clash, self._selector, self._service.ensure_capture, revision
             )
 
     def _build(self, snap: Data) -> dict[str, Any]:
@@ -354,6 +412,10 @@ class SingBoxDataPlane:
             return True, ""  # running config already has every outbound
         # _reload re-asserts the selector (selector_default) in the restart's
         # `after` hook.
+        if self._service.capture_enabled:
+            ok, msg = await self._service.prepare_on()
+            if not ok:
+                return False, msg
         ok, msg = await self._reload(cfg, key, selector_default(snap))
         if not ok:
             return False, msg
@@ -364,7 +426,13 @@ class SingBoxDataPlane:
         await self._await_outbounds_ready(cfg)
         if self._state is not None and not self._state.snapshot().vpn_on:
             return False, "Turn the VPN on to test servers"
-        return await self._finish_ready()
+        # Tests of an alternative node run on the router. Materializing it
+        # does not authorize LAN access, including during an outage.
+        current = self._current_snapshot(snap)
+        if active_tag(current) is not None and _structural_key(self._build(current)) == key:
+            self._service.config_ready = True
+            await self._finish_ready()
+        return True, ""
 
     async def _await_outbounds_ready(self, cfg: dict[str, Any]) -> None:
         """Poll /proxies until every server outbound in `cfg` is registered (so
@@ -405,6 +473,15 @@ class SingBoxDataPlane:
         if not snap.vpn_on:
             raise RuntimeError("VPN switched off during reload")
         target = active_tag(snap)
+        # Materialize alternatives for named-outbound tests even while the
+        # selection is missing. This config rejects all inbound traffic before
+        # the selector and cannot pass the LAN readiness check without a node.
+        if (
+            target is None
+            and fallback == "direct"
+            and cfg["route"]["rules"][:1] == [{"action": "reject"}]
+        ):
+            return fallback
         selector = next(
             (ob for ob in cfg.get("outbounds", []) if ob.get("tag") == self._selector), {}
         )
@@ -613,8 +690,8 @@ class SingBoxDataPlane:
                 await self._select_latest_after_reload(restored_cfg, rollback_target)
 
             restored, restore_msg = await self._service.restart(after=_restore_select)
-            if restored and self._state is not None:
-                restored, restore_msg = await self._finish_ready()
+            # A restored config may carry old credentials under the same tag.
+            # Only a successfully applied current configuration may reopen LAN.
             if not restored:
                 msg = f"{msg}; rollback service failed: {restore_msg}"
 
@@ -626,6 +703,7 @@ class SingBoxDataPlane:
 # latency-sensitive autoselect path) so a merely-slow-but-working node isn't
 # flagged unreachable; the two-tick debounce in the watchdog covers transients.
 _REACHABLE_TIMEOUT_MS = 4000
+_MISSING_NODE_MSG = "Selected server is missing; LAN internet is blocked"
 
 # The exact banner the watchdog raises for a lost capture. A constant because
 # the clear path matches on it: anything else in `last_error` is a real apply
@@ -706,6 +784,7 @@ class SingBoxWatchdogDeps:
         clash: ClashClient,
         *,
         capture_sink: Callable[[bool | None], None] | None = None,
+        retry_apply: Callable[[], None] | None = None,
         selector_tag: str = SELECTOR_TAG,
         reselect_attempts: int = 30,
         reselect_delay: float = 0.5,
@@ -715,7 +794,9 @@ class SingBoxWatchdogDeps:
     ):
         self._config_path = Path(config_path) if config_path is not None else None
         self._state = state
+        self._retry_apply = retry_apply
         self._capture_sink = capture_sink
+        self._checked_exit: bool | None = None
         self._diag_dir = diag_dir
         self._service = service
         self._clash = clash
@@ -730,10 +811,29 @@ class SingBoxWatchdogDeps:
     def applying(self) -> bool:
         return self._state.snapshot().applying
 
-    async def is_running(self) -> bool:
-        if not await self._service.is_running():
+    async def awaiting_configuration(self) -> bool:
+        """Hold an orphaned selection; retry config failures with the normal apply worker."""
+        if not self._service.capture_enabled:
             return False
-        return await self._clash.healthy()
+        async with self._service.op_lock():
+            snap = self._state.snapshot()
+            if not snap.vpn_on or snap.applying:
+                return False
+            missing = active_tag(snap) is None
+            if self._service.config_ready and not missing:
+                return False
+            await _close_lan()
+            if not missing and self._retry_apply is not None:
+                self._retry_apply()
+            return True
+
+    async def is_running(self) -> bool:
+        running = await self._service.is_running() and await self._clash.healthy()
+        if not running and self.vpn_on() and self._service.capture_enabled:
+            async with self._service.op_lock():
+                if self.vpn_on():
+                    await _close_lan()
+        return running
 
     async def ensure_capture(self) -> bool:
         """Observe selector, restore capture and release guards as one operation."""
@@ -743,30 +843,34 @@ class SingBoxWatchdogDeps:
         return await self._ensure_capture_locked()
 
     async def _ensure_capture_locked(self) -> bool:
+        self._checked_exit = None
         snap = self._state.snapshot()
         if not snap.vpn_on:
             return False
-        if snap.vpn_on:
-            revision = getattr(self._state, "egress_revision", 0)
-            target = active_tag(snap)
-            if target is None:
-                return False
-            try:
-                selected = await self._clash.current(self._selector)
-            except Exception:
-                return False
-            if (
-                selected != target
-                or getattr(self._state, "egress_revision", 0) != revision
-                or not self._state.snapshot().vpn_on
-            ):
-                return False
-        if not self._service.capture_enabled:
-            return await self._service.ensure_capture()
-        ready, _message = await _release_ready_guards(
-            self._state, self._clash, self._selector, self._service.ensure_capture
-        )
-        return ready
+        if self._service.capture_enabled:
+            if snap.applying or not self._service.config_ready or active_tag(snap) is None:
+                await _close_lan()
+                # Capture and node availability are different observations.
+                return await self._service.capture_state() is True
+            ready, message = await _release_ready_guards(
+                self._state,
+                self._clash,
+                self._selector,
+                self._service.ensure_capture,
+                self._state.egress_revision,
+            )
+            if ready or message == _NODE_UNREACHABLE_MSG:
+                self._checked_exit = ready
+                if ready and snap.last_error == _NODE_UNREACHABLE_MSG:
+                    await self.clear_fault("node_unreachable")
+                return True
+            self._checked_exit = None
+            return False
+        revision = self._state.egress_revision
+        target = active_tag(snap)
+        if target is None or await self._clash.current(self._selector) != target:
+            return False
+        return self._state.egress_revision == revision and await self._service.ensure_capture()
 
     def off_cleanup_pending(self) -> bool:
         return self._service.off_cleanup_pending
@@ -979,6 +1083,9 @@ class SingBoxWatchdogDeps:
         raises: a controller hiccup reads as None ("can't tell"), not a failure,
         so it won't trip a false unreachable warning.
         """
+        if self._service is not None and self._service.capture_enabled:
+            result, self._checked_exit = self._checked_exit, None
+            return result
         try:
             revision = getattr(self._state, "egress_revision", 0)
             snap = self._state.snapshot()
@@ -1027,7 +1134,9 @@ class SingBoxWatchdogDeps:
         the point of checking the *state* rather than patching that path is that
         it heals every cause, including the ones nobody has thought of.
         """
-        target = selector_default(self._state.snapshot())
+        target = active_tag(self._state.snapshot())
+        if target is None:
+            return None
         try:
             now = await self._clash.current(self._selector)
         except ClashError:
@@ -1041,10 +1150,12 @@ class SingBoxWatchdogDeps:
             now,
             target,
         )
-        if self._service.capture_enabled and not await killswitch.prepare_reload(
-            divert.TPROXY_MARK
-        ):
-            return None
+        if self._service.capture_enabled:
+            async with self._service.op_lock():
+                if not self.vpn_on() or not await _close_lan():
+                    return None
+                if not await killswitch.prepare_reload(divert.TPROXY_MARK):
+                    return None
         try:
             await self._reselect_latest()
         except Exception:

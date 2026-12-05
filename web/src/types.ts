@@ -107,6 +107,8 @@ export interface MetricsFrame {
   // Wall-clock ms when this frame reached the browser (client-side). The two
   // add up to how stale the reading really is.
   received_at?: number;
+  sample_id?: number; // router monotonic sample timestamp, stable across cached reads
+  sample_age_s?: number;
   now?: string;
   down_rate?: number;
   up_rate?: number;

@@ -5,6 +5,8 @@ import { useHealth } from "../useHealth";
 import {
   CAPTURE_GAP_MSG,
   CAPTURE_LOST_MSG,
+  MISSING_SERVER_MSG,
+  NODE_UNREACHABLE_MSG,
   failureTitle,
   type ActionKind,
 } from "../health";
@@ -66,14 +68,8 @@ function activeServer(
       };
     }
   }
-  // The selection outlived the subscription refresh that removed it. Show the
-  // ids rather than "none selected" — the VPN is pointed at this thing.
-  return {
-    name: a.server_id,
-    sub: a.subscription_id,
-    type: "",
-    ms: pings[a.server_id]?.ms ?? null,
-  };
+  // Keep the remembered node visible for diagnosis, without a stale delay.
+  return { name: a.server_id, sub: state.subscriptions.find(s => s.id === a.subscription_id)?.label ?? "", type: "", ms: null };
 }
 
 /** Highest value in the window, ignoring gaps. This is what the charts were
@@ -343,7 +339,9 @@ export function Dashboard() {
   // apply failure is neither.
   const lostBanner = state.last_error === CAPTURE_LOST_MSG;
   const healedGap = !!last?.ok && last.msg === CAPTURE_GAP_MSG;
-  const applyFailed = !!last && !last.ok && !lostBanner && !state.applying;
+  const serverFault = state.vpn_on &&
+    (state.last_error === MISSING_SERVER_MSG || state.last_error === NODE_UNREACHABLE_MSG);
+  const applyFailed = !!last && !last.ok && !lostBanner && !serverFault && !state.applying;
 
   const act = (kind: ActionKind) => {
     // Every one of these is a real apply. `toggleVpn(true)` while already on

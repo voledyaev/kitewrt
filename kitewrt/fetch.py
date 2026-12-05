@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import ssl
 from urllib.parse import urlparse
 
 import httpx
@@ -40,6 +41,10 @@ DEFAULT_TIMEOUT_S = 30.0
 
 class FetchError(Exception):
     """Raised for any fetch-time failure (network, HTTP non-2xx, oversize)."""
+
+
+class FetchTransportError(FetchError):
+    """The request could not be completed over the selected network path."""
 
 
 def blocks_ssrf(host: str) -> bool:
@@ -153,12 +158,15 @@ async def fetch_url(
     *,
     max_bytes: int = MAX_BODY_BYTES,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    via_proxy: bool = False,
 ) -> bytes:
     """Bound the entire fetch, including DNS guards and a trickling body."""
     try:
-        return await asyncio.wait_for(_fetch_url(client, url, max_bytes=max_bytes), timeout_s)
+        return await asyncio.wait_for(
+            _fetch_url(client, url, max_bytes=max_bytes, via_proxy=via_proxy), timeout_s
+        )
     except asyncio.TimeoutError as exc:
-        raise FetchError(f"fetch exceeded {timeout_s:g}s total budget") from exc
+        raise FetchTransportError(f"fetch exceeded {timeout_s:g}s total budget") from exc
 
 
 async def _fetch_url(
@@ -166,6 +174,7 @@ async def _fetch_url(
     url: str,
     *,
     max_bytes: int = MAX_BODY_BYTES,
+    via_proxy: bool,
 ) -> bytes:
     """GET url; return bytes; raise FetchError on any problem.
 
@@ -190,7 +199,7 @@ async def _fetch_url(
     # `CONNECT localhost:9090` is resolved by sing-box's own `dns-local`
     # (dnsmasq), i.e. straight back to the router.
     tunnels = getattr(client, "tunnels", None)
-    resolving_fetcher = not (tunnels is not None and await tunnels())
+    resolving_fetcher = not via_proxy and not (tunnels is not None and await tunnels())
     try:
         host = urlparse(url).hostname
     except ValueError as exc:
@@ -230,4 +239,21 @@ async def _fetch_url(
         # often stringify to "" — fall back to the exception class name so the
         # API surfaces "ConnectTimeout" / "ConnectError" instead of a useless
         # generic "error" (the empty detail otherwise collapses to that).
-        raise FetchError(str(exc).strip() or type(exc).__name__) from exc
+        error = str(exc).strip() or type(exc).__name__
+        if isinstance(
+            exc,
+            (
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.ProxyError,
+                httpx.RemoteProtocolError,
+                OSError,
+            ),
+        ):
+            cause: BaseException | None = exc
+            while cause is not None:
+                if isinstance(cause, ssl.SSLError):
+                    raise FetchError(error) from exc
+                cause = cause.__cause__ or cause.__context__
+            raise FetchTransportError(error) from exc
+        raise FetchError(error) from exc
