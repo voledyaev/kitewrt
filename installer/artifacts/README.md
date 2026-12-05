@@ -46,21 +46,21 @@ them from the official releases — a mirror with a repacked tarball will fail.
 ## sing-box (the usual blocker — GitHub)
 
 The pinned version is `SINGBOX_VERSION` in [`installer/steps.py`](../steps.py)
-(currently **1.14.4**). For a Flint 2 / any aarch64 router:
+(currently **1.14.7**). For a Flint 2 / any aarch64 router:
 
 ```sh
-curl -fLO https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-arm64.tar.gz
-mv sing-box-1.14.4-linux-arm64.tar.gz installer/artifacts/
+curl -fLO https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-arm64.tar.gz
+mv sing-box-1.14.7-linux-arm64.tar.gz installer/artifacts/
 ```
 
 ## uv (also GitHub)
 
 The pinned version is `UV_VERSION` in [`installer/steps.py`](../steps.py)
-(currently **0.13.9**). uv is what installs the daemon's Python deps on the
+(currently **0.13.12**). uv is what installs the daemon's Python deps on the
 router — it replaced pip, so this is not optional. Same arch, `musl` target:
 
 ```sh
-curl -fLO https://github.com/astral-sh/uv/releases/download/0.13.9/uv-aarch64-unknown-linux-musl.tar.gz
+curl -fLO https://github.com/astral-sh/uv/releases/download/0.13.12/uv-aarch64-unknown-linux-musl.tar.gz
 mv uv-aarch64-unknown-linux-musl.tar.gz installer/artifacts/
 ```
 
@@ -135,10 +135,10 @@ GitHub is blocked, which is exactly why this folder covers GitHub and PyPI only.
 
 ## Managed Python (ARM64 and x86-64)
 
-New installs pin CPython **3.15.2**, python-build-standalone build **20261026**.
+New installs pin CPython **3.15.2**, python-build-standalone build **20261201**.
 For ARM64, place the official checksummed archive
-`cpython-3.15.2+20261026-aarch64-unknown-linux-musl-install_only_stripped.tar.gz`
-from the [20261026 release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026)
+`cpython-3.15.2+20261201-aarch64-unknown-linux-musl-install_only_stripped.tar.gz`
+from the [20261201 release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261201)
 in this directory. Use `x86_64-unknown-linux-musl` for x86-64. Static builds cannot
 load pydantic-core and are not supported. Offline wheels must match Python 3.15
 and the router's musllinux architecture. The installer leaves firmware Python
