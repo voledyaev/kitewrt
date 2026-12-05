@@ -505,11 +505,16 @@ async def test_capture_installs_once_the_listener_is_up(monkeypatch):
 
     monkeypatch.setattr(svc, "_wait_for_listener", ready)
     monkeypatch.setattr(svc, "detect_uplinks", uplinks)
+    from unittest.mock import AsyncMock
+
+    guard = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc.egress_guard, "ensure", guard)
     monkeypatch.setattr(divert, "install", record)
 
     s = svc.SingBoxService(capture_enabled=True)
     assert await s.ensure_capture() is True
     assert installed == [["eth1"]]
+    guard.assert_awaited_once_with(["eth1"], [])
 
 
 async def test_capture_refuses_when_the_wan_cannot_be_identified(monkeypatch):

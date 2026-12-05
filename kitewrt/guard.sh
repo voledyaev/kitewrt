@@ -76,7 +76,10 @@ reload_guarded() {
         "--comment \"?(${RELOAD_COMMENT}|${RELOAD_PROXY_COMMENT})\"? "
 }
 
-protected() { boot_guarded || reload_guarded; }
+protected() {
+    boot_guarded || reload_guarded ||
+        { ! hooked && nft list chain inet kitewrt_guard forward >/dev/null 2>&1; }
+}
 
 listening() {
     awk -v p=":$PORT_HEX" '$4 == "0A" && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }' \
@@ -134,11 +137,12 @@ release_reload_guards() {
 
 release() {
     # Explicit off: stop procd before clearing its launch protection.
-    "$INIT/singbox" stop 2>/dev/null
+    "$INIT/singbox" stop 2>/dev/null || return 1
     release_reload_guards
     release_boot_guards
     iptables -w 5 -t mangle -F "$CHAIN" 2>/dev/null
     iptables -w 5 -t mangle -F "${CHAIN}_next" 2>/dev/null
+    printf '%s\n' 'add table inet kitewrt_guard' 'delete table inet kitewrt_guard' | nft -f /proc/self/fd/0
 }
 
 recover() {
@@ -177,18 +181,18 @@ page_up() {
     mkdir -p "$PAGE/cgi-bin"
     cat >"$PAGE/index.html" <<'HTML'
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>kitewrt is down</title>
+<title>KiteWrt recovery</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#222;background:#fafafa}
 @media(prefers-color-scheme:dark){body{color:#ddd;background:#161616}}
 button{font:inherit;padding:.6rem 1rem;border-radius:.4rem;border:1px solid #b33;background:#c33;color:#fff;cursor:pointer}
 code{font-size:.9em}</style>
-<h1>kitewrt is down</h1>
+<h1>KiteWrt needs recovery</h1>
 <p>The kitewrt daemon on this router stopped and could not be restarted.
-The VPN is <b>on</b>, so the network is held <b>offline on purpose</b>: without the
-VPN running, traffic would otherwise go out unprotected.</p>
+The router VPN is still set to <b>On</b>. Internet access through the router
+may be interrupted while KiteWrt recovers.</p>
 <p>The router keeps trying to bring kitewrt back every few minutes.</p>
 <form method="post" action="/cgi-bin/vpn-off">
-<p><button type="submit">Turn the VPN off — use the internet without it</button></p>
+<p><button type="submit">Turn VPN off and release the LAN</button></p>
 </form>
 <p>Turning it on again later works as usual from the kitewrt page once it is back.
 Details: <code>logread -e kitewrt</code> and <code>/etc/kitewrt/data/diag/</code> on the router.</p>
@@ -210,18 +214,21 @@ if [ -f "$STATE" ]; then
     if ! { sed 's/"vpn_on": *true/"vpn_on": false/' "$STATE" >"$STATE.guard" &&
         chmod 600 "$STATE.guard" && mv "$STATE.guard" "$STATE"; }; then
         rm -f "$STATE.guard"
-        printf 'Status: 500 Internal Server Error\\r\\nContent-Type: text/plain\\r\\n\\r\\nCould not save VPN off; traffic remains protected.\\n'
+        printf 'Status: 500 Internal Server Error\\r\\nContent-Type: text/plain\\r\\n\\r\\nCould not save VPN off. Retry.\\n'
         exit 0
     fi
 fi
-sh "$SELF" --release >/dev/null 2>&1
+if ! sh "$SELF" --release >/dev/null 2>&1; then
+    printf 'Status: 503 Service Unavailable\\r\\nContent-Type: text/plain\\r\\n\\r\\nVPN off saved; LAN cleanup failed. Retry.\\n'
+    exit 0
+fi
 echo "\$(date '+%F %T') VPN turned off from the guard page; LAN released" >>"$EVENT"
 logger -t kitewrt-guard "VPN turned off from the emergency page; LAN released"
 printf 'Content-Type: text/html; charset=utf-8\\r\\n\\r\\n'
 printf '<!doctype html><meta charset="utf-8"><title>VPN off</title>'
 printf '<p style="font:16px system-ui;max-width:36rem;margin:3rem auto">'
-printf 'The VPN is off and the internet works without it. kitewrt will come back '
-printf 'with the VPN off; turn it on from its page when you want it.</p>'
+printf 'The router VPN is off. LAN cleanup completed. You can turn it on again '
+printf 'when the KiteWrt dashboard returns.</p>'
 CGI
     chmod 755 "$PAGE/cgi-bin/vpn-off"
     # 0.0.0.0 like the daemon: the installer's firewall rule drops :8088 from
@@ -234,6 +241,13 @@ CGI
 # procd respawns the command itself, not start_service(). Guard every exec,
 # including crash recovery, before the binary can bind a cached direct selector.
 # Python is only a bounded setup step; exec preserves the PID procd supervises.
+if [ "${1:-}" = --boot-policy ]; then
+    vpn_on || exit 0
+    PYTHON=/usr/lib/kitewrt/python/bin/python3
+    [ -x "$PYTHON" ] || PYTHON=/usr/bin/python3
+    PYTHONPATH=/usr/lib/kitewrt:/usr/lib/kitewrt/vendor exec "$PYTHON" -m kitewrt.egress_guard
+fi
+
 if [ "${1:-}" = --launch-singbox ]; then
     PYTHON=/usr/lib/kitewrt/python/bin/python3
     [ -x "$PYTHON" ] || PYTHON=/usr/bin/python3
@@ -251,7 +265,7 @@ fi
 # Reuse the same release logic from the emergency CGI, including boot guards.
 if [ "${1:-}" = --release ]; then
     release
-    exit 0
+    exit $?
 fi
 
 strikes=0

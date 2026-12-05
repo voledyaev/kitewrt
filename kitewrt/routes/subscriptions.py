@@ -105,8 +105,7 @@ async def _delay_test_all(
     reason is gone with the tun: router-origin traffic takes OUTPUT and is never
     captured. The two above are not.) sing-box's Clash delay-test dials through
     each outbound, so it reflects the real end-to-end RTT and covers every
-    protocol. Materializing first means it works with the VPN off too (sing-box
-    is brought up with this sub's outbounds purely for the test)."""
+    protocol. With VPN on, materialize a newly imported subscription before testing."""
     snap = state.snapshot()
     sub = next((s for s in snap.subscriptions if s.id == sub_id), None)
     if sub is None:

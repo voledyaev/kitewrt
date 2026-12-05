@@ -97,16 +97,29 @@ def server_addresses(snap: Data) -> list[str]:
     author would get to choose which (red-team finding). Those nodes are left
     captured — a device's own tunnel to them is merely double-wrapped.
     """
-    ips: set[str] = set()
+    return [f"{ip}/32" for ip in sorted(set(bypass_endpoints(snap).values()))]
+
+
+def bypass_endpoints(snap: Data) -> dict[str, str]:
+    """The same dedicated endpoints drive LAN DNS answers and kernel bypass."""
+    result: dict[str, str] = {}
+    shared_ips: set[str] = set()
     for sub in snap.subscriptions:
         for srv in sub.servers:
-            if (srv.params or {}).get("type", "") in _CDN_TRANSPORTS:
+            ip = srv.host
+            if not _is_ip(ip):
+                ep = snap.endpoints.get(srv.host)
+                if ep is None:
+                    continue
+                ip = ep.ip
+            if not acceptable(ip):
                 continue
-            if _is_ip(srv.host):
-                ips.add(srv.host)
-            elif (ep := snap.endpoints.get(srv.host)) is not None:
-                ips.add(ep.ip)
-    return [f"{ip}/32" for ip in sorted(ips) if acceptable(ip)]
+            network = srv.params.get("net" if srv.type == "vmess" else "type", "").lower()
+            if network in _CDN_TRANSPORTS or srv.params.get("plugin"):
+                shared_ips.add(ip)
+            else:
+                result[srv.host] = ip
+    return {host: ip for host, ip in result.items() if ip not in shared_ips}
 
 
 def pin(outbound: dict[str, Any], host: str, endpoints: dict[str, ResolvedEndpoint]) -> None:

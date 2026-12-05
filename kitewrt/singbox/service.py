@@ -18,8 +18,8 @@ rules follow, and both matter:
    the ISP. That is the fail-closed property `strict_route` used to give us,
    for free — which is why restart() needs no kill-switch bracket any more.
 
-Server switching and on/off are live Clash API calls (no restart). This service
-is touched only for structural reloads (servers/rules/DNS).
+An explicit Off stops the process, removes capture, and releases protection.
+The next On restores protection before starting the process.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from kitewrt import divert, killswitch
+from kitewrt import divert, egress_guard, killswitch
 from kitewrt.process import OutputLimitError, communicate, wait_process
 
 logger = logging.getLogger(__name__)
@@ -113,7 +113,10 @@ class SingBoxService:
         self._timeout = timeout_s
         # Off by default so unit tests (fake init script) never touch real
         # iptables; production enables it in the lifespan.
-        self._capture_enabled = capture_enabled
+        self.capture_enabled = capture_enabled
+        # The previous daemon may have died after stop but before guard release.
+        # Boot and each failed/cancelled Off keep cleanup pending until success.
+        self.off_cleanup_pending = capture_enabled
         self._listener_timeout_s = listener_timeout_s
         # How long a start that is still *alive* may take to bind. See
         # `_wait_for_start`: past `listener_timeout_s` we keep waiting only
@@ -219,6 +222,21 @@ class SingBoxService:
             logger.error("could not restore quarantined %s: %s", self._cache, exc)
         return ok, msg
 
+    async def prepare_on(self) -> tuple[bool, str]:
+        """Protect the LAN before configuration validation or a listener restart."""
+        if not self.capture_enabled:
+            return True, ""
+        async with self.op_lock():
+            self.off_cleanup_pending = True
+            if not await egress_guard.hold():
+                await killswitch.prepare_boot()
+                return False, "could not establish firewall-independent VPN protection"
+            if not await killswitch.prepare_reload(divert.TPROXY_MARK):
+                return False, "could not protect VPN-on configuration apply"
+            if await self.capture_state() is not True and not await killswitch.prepare_boot():
+                return False, "could not protect missing LAN capture during apply"
+            return True, ""
+
     async def start(self) -> tuple[bool, str]:
         async with self.op_lock():
             ok, msg = await self._guarded("start")
@@ -231,8 +249,20 @@ class SingBoxService:
         async with self.op_lock():
             if may_release is not None and not may_release():
                 return False, "VPN intent changed before direct fallback"
+            if (
+                self.capture_enabled
+                and not self.off_cleanup_pending
+                and await self._process_state() is False
+                and await self.capture_state() is False
+            ):
+                # Background rule/subscription refreshes also signal an apply.
+                # A confirmed clean Off must not briefly block forwarding again.
+                if may_release is not None and not may_release():
+                    return False, "VPN intent changed while checking the stopped service"
+                return True, ""
+            self.off_cleanup_pending = self.capture_enabled
             protected = False
-            if self._capture_enabled:
+            if self.capture_enabled:
                 protected = await killswitch.prepare_boot()
                 if not protected:
                     return False, "cannot protect capture teardown"
@@ -245,22 +275,29 @@ class SingBoxService:
                 return ok, msg
             if may_release is not None and not may_release():
                 return False, "VPN intent changed during direct fallback; protection retained"
-            if self._capture_enabled:
+            if self.capture_enabled:
                 if not await killswitch.release_reload(divert.TPROXY_MARK):
                     return False, "could not release stopped listener protection"
                 if may_release is not None and not may_release():
                     return False, "VPN intent changed during direct fallback; protection retained"
+                if not await egress_guard.release():
+                    return False, "could not release VPN forwarding and DNS policies"
+                if may_release is not None and not may_release():
+                    await egress_guard.hold()
+                    return False, "VPN intent changed during forwarding policy release"
                 if protected and not await killswitch.sweep():
                     return False, "could not release direct fallback protection"
                 if may_release is not None and not may_release():
+                    await egress_guard.hold()
                     await killswitch.prepare_boot()
                     return False, "VPN intent changed during fallback cleanup; protection restored"
+            self.off_cleanup_pending = False
             return ok, msg
 
     async def stop_protected(self) -> tuple[bool, str]:
         """Stop a failed candidate without interpreting failure as VPN-off."""
         async with self.op_lock():
-            if self._capture_enabled:
+            if self.capture_enabled:
                 if not await killswitch.prepare_boot():
                     return False, "could not protect failed candidate forwarding"
                 if not await killswitch.prepare_reload(divert.TPROXY_MARK):
@@ -295,8 +332,9 @@ class SingBoxService:
         — the LAN then keeps working unproxied, which is a far better failure
         than a silent black hole.
         """
-        if not self._capture_enabled:
+        if not self.capture_enabled:
             return False
+        self.off_cleanup_pending = True
         if not await _wait_for_listener(divert.TPROXY_PORT, self._listener_timeout_s):
             logger.error(
                 "sing-box is not listening on tproxy port %d; leaving the LAN "
@@ -336,13 +374,16 @@ class SingBoxService:
             )
             await killswitch.prepare_boot()
             return False
+        if not await egress_guard.ensure(uplinks, self._bypass):
+            await killswitch.prepare_boot()
+            return False
         ok = await divert.install(uplinks, bypass_nets=self._bypass, port=divert.TPROXY_PORT)
         if not ok:
             await killswitch.prepare_boot()
         return ok
 
     async def remove_capture(self) -> bool:
-        if self._capture_enabled:
+        if self.capture_enabled:
             return await divert.remove(port=divert.TPROXY_PORT)
         return True
 
@@ -374,6 +415,9 @@ class SingBoxService:
         return await self._guarded("restart", after=after)
 
     async def is_running(self) -> bool:
+        return await self._process_state() is True
+
+    async def _process_state(self) -> bool | None:
         """Whether **our** sing-box is up — not whether any sing-box is.
 
         `pidof sing-box` matches by name, so a second one on the router
@@ -397,6 +441,8 @@ class SingBoxService:
         )
         if code == 0:
             return True
+        if code != 1:
+            return None
         # No pidfile at all → fall back to matching by name. An install predating
         # the `procd_set_param pidfile` line, or a sing-box someone started by
         # hand, still deserves an answer; a *stale* pidfile is handled above,
@@ -404,8 +450,10 @@ class SingBoxService:
         exists, _ = await _run(["sh", "-c", f"[ -s {SINGBOX_PIDFILE} ]"], timeout_s=5.0)
         if exists == 0:
             return False  # our pidfile is there and its process is gone
+        if exists != 1:
+            return None
         code, _ = await _run(["pidof", "sing-box"], timeout_s=5.0)
-        return code == 0
+        return code == 0 if code in (0, 1) else None
 
     async def _guarded(
         self, action: str, *, after: Callable[[], Awaitable[None]] | None = None
@@ -418,7 +466,8 @@ class SingBoxService:
         failure stops the process without removing capture or protection;
         successful confirmation leaves release to the intent-aware controller.
         """
-        if self._capture_enabled:
+        if self.capture_enabled:
+            self.off_cleanup_pending = True
             if after is None:
                 return False, "selector confirmation is required before starting captured traffic"
             if not await killswitch.prepare_reload(divert.TPROXY_MARK):

@@ -8,9 +8,16 @@
 # started counting again from zero, and never reached the emergency page.
 # Measured on the Flint 2.
 
-START=96
+# Arm saved On intent before the normal OpenWrt firewall (19) and network (20).
+START=18
 STOP=04
 USE_PROCD=1
+
+boot() {
+    /bin/sh /usr/lib/kitewrt/kitewrt/guard.sh --boot-policy ||
+        logger -t kitewrt-guard "could not establish early VPN forwarding policy"
+    start "$@"
+}
 
 start_service() {
     procd_open_instance

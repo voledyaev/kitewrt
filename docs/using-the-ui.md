@@ -11,56 +11,45 @@ only — the WAN side is DROPped by a firewall rule on purpose.
 
 | Action | What it does |
 |---|---|
-| **Pick a different country tile** | Switches the active server **live** via sing-box's Clash API — no process restart. Connections to the old server drain. Usually sub-second. |
-| **VPN toggle on** | Points sing-box's selector at the chosen server. A live Clash API switch when the config structure is unchanged; the first time (or after a structural change) it's a config reload + restart. The capture stays installed across that restart, which makes the window fail-closed on its own — TPROXY with no listener drops. |
-| **VPN toggle off** | Points the selector at `direct` — a live switch. The capture stays installed and sing-box keeps handling the connections; it just dials them out itself instead of through the proxy server. |
-| **DNS → advanced** | Optional overrides. DNS is automatic out of the box; the two fields (encrypted DoH, direct resolver) are for networks where the automatic choice is wrong. Empty = automatic. The DoH URL has to be an IP literal — see [DNS](./openwrt-notes.md#dns). |
-| **Refresh / add subscription** | Re-fetch a subscription, or add another (URL or inline `vless://`). Multiple subscriptions coexist. Every subscription is also auto-refreshed in the background (~6 h), so a provider rotating its servers shows up without a click. |
-| **Test a subscription** | Delay-tests every server *through the proxy* (the full ISP→server→internet round-trip) and records the result as a latency badge, re-sorting the tiles. Observation only — it never changes the active server. |
-| **⚡ Fastest** | The same measurement as Test, and then it switches to the lowest-latency server. The two buttons run identical probes; only what happens afterwards differs. |
-| **Set / refresh / reset rules** | Validate + apply a sing-box route-rules URL; reset clears it back to all-traffic-through-VPN (private/LAN direct). Format: [docs/rules-format.md](./rules-format.md). |
-| **Dashboard** | WAN throughput with its 30 s peak, router CPU, memory and temperature, the reachability probes, top flows by host (with tcp/udp type and whether each took the tunnel), and a **per-device** breakdown — which LAN client is using how much. Shown whether or not the VPN is on: the CPU and the WAN link are just as real either way. |
+| **Select a server** | With VPN on, switches the running selector. With VPN off, remembers the server for the next start. |
+| **VPN on / off** | On starts sing-box, selects the server and installs LAN capture. Off stops the managed service and removes its interception so clients can use the router’s ordinary forwarding and DNS policies. You can request Off while On is being applied. |
+| **DNS → advanced** | Overrides the DoH endpoint and direct resolver used by KiteWrt while VPN is on. See [DNS](./openwrt-notes.md#dns). |
+| **Add / refresh a subscription** | Imports a URL or inline server link. Background refresh checks subscription lists about every six hours. |
+| **Test / fastest** | Both require VPN on. Test measures delay through each server and updates the tiles. Fastest also selects the reachable server with the lowest measured delay. |
+| **Set / refresh / reset rules** | Imports and validates a [routing document](./rules-format.md). Reset removes its rules and bypass networks and restores KiteWrt's built-in policy. |
 
-The UI takes a live `/ws` push feed, so changes made from another device show up
-automatically. If the socket is down it falls back to polling every 10 s (0.5 s
-while an apply is in flight, so the "applying…" state clears promptly).
+## Reading the dashboard
 
-## The headline is a claim about your traffic, not about the switch
+**Captured** means the watchdog observed the IPv4 LAN capture rules. Destinations
+can still use direct routes and bypass networks according to policy.
+**No capture** means the VPN was requested but the expected firewall hook is
+missing. The firewall reading alone cannot tell whether a packet was dropped or
+forwarded. **Unverified** means a fresh reading for the requested state is
+unavailable. **Off unconfirmed** means capture is gone but KiteWrt reported an
+error. Use **Retry VPN off** to release any remaining forwarding guards.
 
-"VPN on" and "your LAN is actually being captured" are different facts, and
-every silent failure this project has hunted lives in the gap between them — a
-`firewall restart` flushing the mangle table, a rebuilt chain missing the
-uplink. So the dashboard never derives its headline from the toggle. It reads
-what the watchdog last *observed* about the capture, says how old that reading
-is, and treats "could not tell" as its own state rather than as "probably fine".
+![Dashboard showing a missing LAN capture with the VPN requested](./images/dashboard-leaking-dark.png)
 
-When the capture is gone, the picture breaks rather than the wording softening —
-and the numbers that corroborate it stop being reassuring:
+**Router reachability** checks external sites from the router. With VPN on it
+uses the local proxy and its routing rules. With VPN off it tests the direct
+route. A time in milliseconds means the site returned the expected HTTP status.
+An unexpected status (such as HTTP 302), a timeout, and a connection failure
+appear separately. The Cloudflare site probe uses its public robots.txt.
+The selected server's last delay test and the public IP observed by the
+router's IP check are shown separately. During a route change the dashboard
+waits for new results.
 
-![KiteWrt dashboard in the leaking state: a hatched red panel reading LEAKING — “Your LAN is on the open internet right now” — with the signal path cut at the capture and re-routed straight to the WAN, 213 hardware-offloaded flows, 0% through the tunnel, and the reachability panel labelled “reachable ≠ protected”](./images/dashboard-leaking-dark.png)
-
-Note what every *other* panel says at that moment: three reachability ticks, a
-working internet connection, and a VPN switch still in the "on" position. All
-true — the internet is working perfectly, through your ISP. So the reachability
-panel relabels itself "reachable ≠ protected", the flow and device tables say
-why they are empty instead of showing a neutral "no active flows", and the
-corroborating numbers (0% through the tunnel, 213 flows back on the hardware
-fast path, an idle proxy under a busy uplink) are all on the same screen as the
-claim.
-
-Colour is reserved for this. No metric on the page is tinted, so a hue anywhere
-means something is being said about the state of your traffic; and each state
-also carries its own glyph, edge treatment and share of the screen, so the page
-still parses in greyscale and without hue.
+Router CPU, memory, temperature and WAN throughput are available in either
+mode. Active flows and source addresses come from sing-box and can include
+direct connections handled by that process. Traffic bypassing sing-box is
+absent from these lists.
 
 ## Settings
 
-**Settings** holds the two things that change how traffic is resolved and routed
-— the split DNS resolvers and the routing-rules URL, with what that document
-actually became (rules, rule-sets, and the bypassed-network count that decides
-whether traffic stays on the router's hardware fast path):
+DNS overrides, imported rules, skipped rules and the count of explicitly
+bypassed networks are shown together.
 
-![The Settings tab: the DNS panel with the foreign DoH URL and the direct resolver, and the routing-rules panel showing the masked rules URL, when it was last fetched, its rule and rule-set counts, and a plain-language note that 8640 networks bypass the tunnel and leave through the ISP in the clear](./images/settings-dark.png)
+![Settings showing DNS mode, the active routing document and its bypass networks](./images/settings-dark.png)
 
 ## Behaviour worth knowing
 
@@ -71,21 +60,15 @@ credentials are a different matter — they necessarily live in
 `/etc/kitewrt/data/state.json` and in the generated `config.json`, because
 sing-box has to dial with them.
 
-**DNS works out of the box, split, with fake-IP for foreign domains.**
-*Foreign* (proxy-routed) A/AAAA lookups get an instant **fake IP**
-(`198.18.x`) — the real resolution happens at the proxy exit (correct CDN, no
-ISP visibility), so page/video startup never waits on DNS. The rarer
-non-A/AAAA foreign queries (HTTPS/SVCB, TXT) go over DoH *through the tunnel*.
-*Direct* (home-region) domains resolve, by default, through the router's own
-resolver — i.e. your ISP's, which picks the nearest CDN — and `*.lan` /
-`localhost` stay local, so LAN devices are reachable by name.
+**DNS follows the active rules.** A proxy-routed IPv4 address query can receive
+a synthetic address from the FakeIP range. sing-box maps that address back to
+the hostname for the outbound connection. Direct DNS rules use the configured
+direct resolver, and local names such as `*.lan` use the router's resolver.
 
-The VPN servers' own hostnames are resolved by the daemon, not on every
-connection: DoH first (your override if set, then Cloudflare and Google by IP),
-the router's resolver as the last resort, and the last good address is
-remembered and dialed directly. A DoH or DNS block therefore cannot take a
-domain-addressed server down; a server that really moves is picked up within
-half an hour.
+KiteWrt resolves VPN server hostnames separately. It tries DoH, can fall
+back to the router's resolver, and remembers the last successful address.
+FakeIP replies have TTL 0 so a client can request a real address when it switches
+to the router's ordinary DNS after VPN off.
 
 Nothing here needs setting. **Settings → DNS → advanced** takes two optional
 overrides — an encrypted DoH endpoint (IP literal) and a direct resolver — for
@@ -107,15 +90,13 @@ exception, on purpose: its HTTP client points at a loopback HTTP inbound
 sing-box exposes (`127.0.0.1:7896`), so subscription and rules fetches can take
 the tunnel when it's up.
 
-**Devices with their own VPN client bypass us.** An on-device
-Shadowrocket/WireGuard wraps traffic before it reaches the router; only that
-tunnel's exit IP shows up. Disable the on-device client to test the router VPN
-there.
+**Devices with their own VPN.** Select Off to test a device-local VPN using
+the normal router connection. While capture is active, configured server
+addresses and explicit bypass networks can still take direct routes.
 
-**IPv6 is blocked, not tunnelled.** The data plane is IPv4-only, so the
-installer adds fail-closed firewall rules dropping forwarded LAN→WAN IPv6 and
-rejecting IPv6 DNS. LAN clients fall back to (tunnelled) IPv4 rather than
-leaking their real IPv6 address around the tunnel.
+**IPv6.** KiteWrt's tunnel captures IPv4. With VPN on it guards IPv6 egress
+and IPv6 DNS to the router. Turning VPN off releases those restrictions and
+restores the router's ordinary IPv6 policy.
 
 **Rules use sing-box's native route-rule JSON.** No proprietary DSL. The
 validator accepts `{"route": {"rules": [...]}}`, the `{"rules": [...]}`

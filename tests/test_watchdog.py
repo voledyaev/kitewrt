@@ -28,6 +28,7 @@ class FakeDeps:
         self.capture_calls = 0
         self._capture_installed = False
         self.capture_removals = 0
+        self.cleanup_pending = False
         self.capture_lost_reports = 0
         self.capture_gap_reports = 0
         self.recorded_capture: list = []
@@ -57,6 +58,9 @@ class FakeDeps:
 
     async def report_capture_restored(self) -> None:
         self.capture_restored_reports += 1
+
+    def off_cleanup_pending(self) -> bool:
+        return self.cleanup_pending
 
     async def remove_capture(self) -> None:
         self.capture_removals += 1
@@ -529,159 +533,6 @@ async def test_every_tick_publishes_what_it_observed():
     assert deps.recorded_capture == [True, False, None]
 
 
-async def test_off_healthy_capture_is_confirmed_to_release_respawn_guards():
-    """An off-state procd respawn must not leave its INPUT guards armed."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = True
-    wd = Watchdog(deps)
-    assert await wd._tick(0) == 0
-    assert deps.capture_calls == 1
-    assert deps.resync_calls == 1
-
-
-async def test_singbox_is_supervised_while_the_capture_is_up_and_vpn_off():
-    """The failure this exists for: VPN off, capture still installed (fake-IP
-    leases outlive the toggle), sing-box crash-loops → every LAN TCP
-    connection black-holed with ICMP still working. Somebody has to restart
-    it."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = True
-    deps._is_running = False
-    deps.restart_results = [(True, "")]
-    wd = Watchdog(deps)
-    await wd._tick(0)  # first down is debounced
-    assert await wd._tick(0) == 0
-    assert deps.restart_calls == 1
-
-
-async def test_nothing_watched_when_vpn_off_and_no_capture():
-    """Genuinely idle: VPN off, no capture, and sing-box down too."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = False
-    wd = Watchdog(deps)
-    assert await wd._tick(0) == 0
-    assert deps.restart_calls == 0
-    assert deps.capture_calls == 0
-
-
-async def test_capture_restored_when_singbox_runs_without_one():
-    """The DNS black-hole that took the LAN down on the live router.
-
-    Our own shutdown removes the capture; sing-box is supervised by procd and
-    keeps running. sing-box's transparent UDP sockets stay bound to the LAN
-    resolver address from earlier tproxy sessions, so with the capture gone
-    they receive client DNS directly and answer nothing — dnsmasq never gets
-    the query. This tick used to return 0 and call it idle.
-    """
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = True
-    wd = Watchdog(deps)
-    assert await wd._tick(0) == 0
-    # Recycled first: re-asserting the capture over the stale sockets was
-    # measured on a real kernel and does not clear them.
-    assert deps.restart_calls == 1
-    assert deps.capture_calls == 1
-
-
-async def test_hybrid_repair_runs_once_not_every_tick():
-    """This branch returns 0, which resets the caller's failure counter — so it
-    gets neither backoff nor the give-up path. Without a latch a persistent
-    failure recycles sing-box every 30s forever, and reports nothing."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = True
-    deps.capture_result = False  # ensure_capture keeps failing
-    wd = Watchdog(deps)
-    for _ in range(10):
-        assert await wd._tick(0) == 0
-    assert deps.restart_calls == 1
-    assert deps.capture_lost_reports == 1  # and the dashboard was told, once
-
-
-async def test_hybrid_repair_rearms_after_the_capture_comes_back():
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = True
-    wd = Watchdog(deps)
-    await wd._tick(0)
-    assert deps.restart_calls == 1
-    deps._capture_installed = True  # episode over
-    await wd._tick(0)
-    deps._capture_installed = False  # a new one starts
-    await wd._tick(0)
-    assert deps.restart_calls == 2
-
-
-async def test_hybrid_repair_covers_a_wedged_singbox():
-    """The worst form of the bug: the process is alive and sitting on the LAN
-    resolver port, but its Clash API stopped answering — so `is_running()`,
-    which requires both, reads False and the branch was skipped entirely."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = False  # pidof AND clash → False
-    deps._process_alive = True  # ...but the process is there
-    wd = Watchdog(deps)
-    assert await wd._tick(0) == 0
-    assert deps.restart_calls == 1
-
-
-async def test_unreadable_capture_state_does_not_recycle():
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = None  # xtables lock held; could not tell
-    deps._is_running = True
-    wd = Watchdog(deps)
-    assert await wd._tick(0) == 0
-    assert deps.restart_calls == 0
-
-
-async def test_hybrid_repair_defers_to_the_give_up_path():
-    """The give-up below deliberately un-captures a sing-box that is not coming
-    back. Re-installing would re-arm exactly what it just disarmed."""
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = False
-    deps._is_running = True
-    wd = Watchdog(deps)
-    assert await wd._tick(2) == 0  # carrying failures → stay out of the way
-    assert deps.restart_calls == 0
-
-
-# --- give-up path -----------------------------------------------------------
-
-
-async def test_gives_up_and_uncaptures_when_vpn_is_off():
-    """The recovery the user would expect from the toggle.
-
-    With the VPN off and sing-box gone for good, the capture holds the LAN
-    hostage: TPROXY with no listener black-holes TCP, and the DNS divert means
-    dnsmasq never sees a query either — the LAN is fully dark. The toggle they
-    would reach for is the one they already flipped, so without this the only
-    way out is SSH.
-    """
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = True
-    deps._is_running = False
-    deps.restart_results = [(False, "boom")] * 10
-
-    wd = Watchdog(deps)
-    failures = 0
-    for _ in range(8):
-        failures = await wd._tick(failures)
-    assert deps.capture_removals >= 1
-    assert not deps._capture_installed
-
-
 async def test_never_gives_up_while_the_vpn_is_on():
     """With the VPN on, dark is the *intended* failure: dropping beats leaking
     real traffic to the ISP. Un-capturing here would silently turn a
@@ -696,19 +547,6 @@ async def test_never_gives_up_while_the_vpn_is_on():
     failures = 0
     for _ in range(8):
         failures = await wd._tick(failures)
-    assert deps.capture_removals == 0
-
-
-async def test_a_single_failure_does_not_trip_the_give_up():
-    deps = FakeDeps()
-    deps._vpn_on = False
-    deps._capture_installed = True
-    deps._is_running = False
-    deps.restart_results = [(False, "boom"), (True, "")]
-
-    wd = Watchdog(deps)
-    await wd._tick(0)  # debounced
-    await wd._tick(0)  # first real restart attempt, fails
     assert deps.capture_removals == 0
 
 
@@ -871,13 +709,11 @@ async def test_unreachable_banner_comes_back_after_an_apply_wipes_it():
     assert deps.fault_reports.count("node_unreachable") == 3
 
 
-async def test_full_stop_cleans_stray_service_without_rearming_capture(monkeypatch, tmp_path):
-    from kitewrt import off_mode
-
-    marker = tmp_path / "full-stop"
-    marker.touch()
-    monkeypatch.setattr(off_mode, "FULL_STOP_MARKER", marker)
+@pytest.mark.parametrize(("capture", "process"), [(True, False), (False, True), (None, True)])
+async def test_full_stop_cleans_stray_service_without_rearming_capture(capture, process):
     deps = FakeDeps()
+    deps._capture_installed = capture
+    deps._is_running = process
     deps._vpn_on = False
     watchdog = Watchdog(deps)
     assert await watchdog._tick(0) == 0
@@ -886,3 +722,12 @@ async def test_full_stop_cleans_stray_service_without_rearming_capture(monkeypat
     deps._is_running = False
     assert await watchdog._tick(0) == 0
     assert deps.capture_removals == 1
+
+
+async def test_off_tick_finishes_failed_guard_release_after_capture_and_process_are_gone():
+    deps = FakeDeps()
+    deps._vpn_on = deps._is_running = deps._capture_installed = False
+    deps.cleanup_pending = True
+    assert await Watchdog(deps)._tick(0) == 0
+    assert deps.capture_removals == 1
+    assert deps.capture_calls == deps.restart_calls == 0

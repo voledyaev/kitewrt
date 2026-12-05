@@ -24,9 +24,9 @@ import type { MetricsFrame } from "./types";
 export type Capture = boolean | null | undefined;
 
 export type Level =
-  | "secure" // verified: everything leaving the LAN is captured and tunnelled
-  | "alarm" // verified bad: traffic is on the open internet right now
-  | "caution" // diverted into a proxy that is not answering — the LAN goes dark
+  | "secure" // LAN capture rules observed
+  | "alarm" // requested LAN capture is missing
+  | "caution" // capture or proxy needs attention
   | "unknown" // we cannot see enough to make a claim
   | "off"; // deliberately not protecting anything
 
@@ -45,7 +45,7 @@ export interface Health {
   claim: string;
   /** One sentence of mechanism for whoever wants to know why. */
   detail: string;
-  /** Positively verified that the LAN is covered. Only ever true for 'secure'. */
+  /** Fresh, positively observed capture. Only ever true for 'secure'. */
   covered: boolean;
   /** Does this state deserve to take space and interrupt? */
   loud: boolean;
@@ -93,6 +93,15 @@ export const PROXY_DOWN_MIN_FRAMES = 5;
  *  sing-box and waits out `ensure_capture` takes tens of seconds; past 90 s the
  *  flag is telling us about the daemon, not about the traffic. */
 export const APPLY_SUPPRESSES_ALARM_MS = 90_000;
+
+/** A cached reading delivered after a toggle can still describe the previous
+ *  intent. Allow one metrics-pump interval for a cached frame sent by a poll. */
+export function captureForIntent(frame: MetricsFrame, changedAt: number | null): Capture {
+  if (changedAt == null) return frame.capture;
+  if (frame.received_at == null || frame.capture_age_s == null) return null;
+  const observed = frame.received_at - (frame.capture_age_s + 1) * 1000;
+  return observed >= changedAt ? frame.capture : null;
+}
 
 /** Age of the capture reading in ms, or null when there has never been one. */
 export function captureAgeMs(m: MetricsFrame, now = Date.now()): number | null {
@@ -188,6 +197,9 @@ export function proxyDownDwellElapsed(
 export interface Facts {
   vpnOn: boolean;
   capture: Capture;
+  /** The latest apply or watchdog diagnostic reported an error. Capture removal
+   *  alone does not confirm that all forwarding guards were released. */
+  lastApplyFailed?: boolean;
   /** From `captureAgeMs`. */
   ageMs: number;
   /** The tunnel was asked for, but sing-box's control plane has not answered
@@ -197,102 +209,88 @@ export interface Facts {
   proxyDown: boolean;
 }
 
-export function health({ vpnOn, capture, ageMs, proxyDown }: Facts): Health {
+export function health({ vpnOn, capture, ageMs, proxyDown, lastApplyFailed }: Facts): Health {
   // Fold staleness into the tri-state before anything else, so every consumer
   // gets it for free and no one can forget.
   const stale = capture != null && ageMs > STALE_AFTER_MS;
   const cap: boolean | null = stale ? null : (capture ?? null);
 
-  const staleNote = stale
-    ? ` The last reading is ${Math.round(ageMs / 1000)}s old — nothing has looked since, so this is memory, not observation.`
-    : "";
+  const lastReading = stale ? ` The last reading is ${Math.round(ageMs / 1000)}s old.` : "";
 
   if (vpnOn && cap === true && proxyDown) {
-    // Diverted into a listener that is not there. TPROXY hands the packet to a
-    // socket that no longer exists and the kernel drops it: TCP hangs and the
-    // LAN stops resolving names, while ICMP keeps working, so "the internet is
-    // down but ping works" is the symptom. Saying CAPTURED here would be
-    // literally true and completely useless.
     return {
       level: "caution",
-      code: "NO LISTENER",
-      claim: "Your LAN is being diverted into a tunnel that is not answering.",
-      detail:
-        "The capture is installed but sing-box has stopped answering on its control port, so diverted connections have nowhere to land — TCP hangs and DNS goes quiet while ping keeps working. The watchdog restarts it on its own; turning the VPN off is what lets it give up and remove the capture instead.",
+      code: "PROXY UNRESPONSIVE",
+      claim: "The proxy controller is not responding.",
+      detail: "LAN capture is installed. Connections that need the proxy may stall while KiteWrt retries.",
       covered: false,
       loud: true,
       action: { label: "Turn VPN off", kind: "stop" },
     };
   }
-
   if (vpnOn && cap === true) {
     return {
       level: "secure",
       code: "CAPTURED",
-      claim: "Everything leaving this LAN goes through the tunnel.",
-      detail:
-        "TCP, UDP and DNS are diverted into sing-box before they can reach the uplink, and anything else is dropped rather than forwarded.",
+      claim: "LAN capture is active.",
+      detail: "Routing rules decide which connections use the selected server and which go direct.",
       covered: true,
       loud: false,
     };
   }
-
   if (vpnOn && cap === false) {
     return {
       level: "alarm",
-      code: "LEAKING",
-      claim: "Your LAN is on the open internet right now.",
-      detail:
-        "The tunnel is up but nothing is being diverted into it. Every device on this network is reaching the internet through your ISP in the clear, DNS queries included.",
+      code: "NO CAPTURE",
+      claim: "VPN is on, but LAN capture is missing.",
+      detail: "KiteWrt could not find its interception rules. Retry to restore capture.",
       covered: false,
       loud: true,
       action: { label: "Restore capture", kind: "reassert" },
     };
   }
-
-  if (vpnOn) {
+  if (vpnOn || cap == null) {
     return {
       level: "unknown",
       code: "UNVERIFIED",
-      claim: "The tunnel is up. Whether your LAN is captured is unknown.",
-      detail:
-        "The capture check returned no answer, so this dashboard cannot tell you whether your traffic is protected. Treat it as unprotected until it can. The watchdog re-reads the ruleset every 30 seconds." +
-        staleNote,
+      claim: vpnOn ? "LAN capture has not been verified." : "VPN is off. Capture removal is unconfirmed.",
+      detail: "Waiting for a fresh firewall reading." + lastReading,
       covered: false,
       loud: true,
-      action: { label: "Re-assert capture", kind: "reassert" },
+      action: vpnOn
+        ? { label: "Restore capture", kind: "reassert" }
+        : { label: "Retry VPN off", kind: "stop" },
     };
   }
-
-  // VPN off. Deliberately ONE state, not two.
-  //
-  // The study modelled `!vpn_on && capture === true` as a fault ("capture rules
-  // installed while sing-box is down"). On this daemon it is the designed
-  // behaviour: turning the VPN off points sing-box's selector at `direct` and
-  // leaves both the process and the capture in place, so the fake IPs handed
-  // out during the last session keep resolving. Traffic still goes straight
-  // out; sing-box just dials it itself. Rendering that as amber would fire an
-  // alarm on every single off.
-  //
-  // A capture with a *dead* sing-box behind it really does black-hole the LAN
-  // with the VPN off — but the daemon publishes `available: false` without ever
-  // asking sing-box once `vpn_on` is false, so the UI has no evidence either
-  // way and must not pretend otherwise. The watchdog is the only thing that can
-  // see it, and it has a give-up-and-uncapture path for exactly this.
+  if (cap) {
+    return {
+      level: "caution",
+      code: "CAPTURE PRESENT",
+      claim: "VPN is off, but LAN capture is still installed.",
+      detail: "If capture remains after the next firewall check, retry VPN off.",
+      covered: false,
+      loud: true,
+      action: { label: "Retry VPN off", kind: "stop" },
+    };
+  }
+  if (lastApplyFailed) {
+    return {
+      level: "caution",
+      code: "OFF UNCONFIRMED",
+      claim: "LAN capture is off. Router forwarding is unconfirmed.",
+      detail: "KiteWrt reported an error. Retry VPN off to release any remaining firewall rules.",
+      covered: false,
+      loud: true,
+      action: { label: "Retry VPN off", kind: "stop" },
+    };
+  }
   return {
     level: "off",
-    code: "DIRECT",
-    claim: "Traffic goes straight out. Nothing is protected.",
-    detail:
-      cap === true
-        ? "The capture is still installed — sing-box is dialling those connections out directly instead of through a proxy server, which is what keeps names handed out during the last session resolving."
-        : cap === false
-          ? "No capture rules are installed and no traffic is being proxied — a plain router."
-          : "Whether capture rules are still installed could not be read. With the VPN off nothing is being proxied either way." +
-            staleNote,
+    code: "OFF",
+    claim: "KiteWrt’s LAN capture is off.",
+    detail: "The firewall check found no KiteWrt LAN capture rules.",
     covered: false,
     loud: false,
-    action: { label: "Turn VPN on", kind: "start" },
   };
 }
 
@@ -391,11 +389,11 @@ export const LEVEL: Record<
 
 /** Must match kitewrt.dataplane._CAPTURE_GAP_MSG. */
 export const CAPTURE_GAP_MSG =
-  "LAN capture was lost and restored — traffic was briefly unproxied";
+  "LAN capture was lost and restored";
 
 /** Must match kitewrt.dataplane._CAPTURE_LOST_MSG. */
 export const CAPTURE_LOST_MSG =
-  "LAN capture was lost and could not be restored (traffic is NOT being proxied)";
+  "LAN capture is missing and could not be restored";
 
 /* Data-plane faults the watchdog raises outside any apply (ok=false on
    `last_apply`). Without a title of their own they read as "Apply failed",
@@ -403,11 +401,11 @@ export const CAPTURE_LOST_MSG =
 
 /** Must match kitewrt.dataplane._SINGBOX_DOWN_MSG. */
 export const SINGBOX_DOWN_MSG =
-  "sing-box is down and could not be restarted — the LAN has no internet while the VPN is on (turning the VPN off restores direct internet)";
+  "KiteWrt could not restart sing-box. Turn VPN off to release the LAN.";
 
 /** Must match kitewrt.dataplane._NODE_UNREACHABLE_MSG. */
 export const NODE_UNREACHABLE_MSG =
-  "The active server is unreachable — sing-box is up but traffic is not leaving; pick another server";
+  "The selected server failed its reachability probe. Try again or select another server.";
 
 /** Must match kitewrt.dataplane.FALLBACK_DIRECT_MSG (a reason follows it in
  *  parentheses). The VPN was turned off and sing-box could not even carry the
@@ -424,7 +422,7 @@ export const DAEMON_WAS_DOWN_MSG =
 /** Banner title for a failed `last_apply`, by who raised it. */
 export function failureTitle(msg: string): string {
   if (msg === SINGBOX_DOWN_MSG) return "VPN is down";
-  if (msg === NODE_UNREACHABLE_MSG) return "Server unreachable";
+  if (msg === NODE_UNREACHABLE_MSG) return "Server probe failed";
   if (msg.startsWith(FALLBACK_DIRECT_MSG)) return "VPN off — running without sing-box";
   if (msg.startsWith(DAEMON_WAS_DOWN_MSG)) return "kitewrt was down";
   return "Apply failed";

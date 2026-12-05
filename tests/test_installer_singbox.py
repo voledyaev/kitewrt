@@ -784,18 +784,13 @@ def test_uninstall_flow_actually_calls_the_capture_teardown():
     assert src.index("stop_singbox") < src.index("remove_capture") < src.index("remove_services")
 
 
-async def test_ipv6_blocks_are_not_scoped_to_one_zone():
-    """A zone-scoped v6 rule lands in that zone's forward chain only, so a guest
-    SSID or IoT VLAN egressed IPv6 untouched — with fw3's masquerade being
-    v4-only, the destination saw the client's real global address. The IPv4
-    capture is deliberately interface-agnostic for exactly this reason; the v6
-    half must not enumerate either."""
+async def test_migration_arms_saved_on_policy_before_removing_permanent_ipv6_rules():
     r = FakeRouter()
     await steps.setup_firewall(r)
-    joined = "\n".join(r.commands)
-    for section in (steps._FW_BLOCK_V6, steps._FW_BLOCK_V6_DNS):
-        assert f"firewall.{section}.src='*'" in joined, section
-        assert f"firewall.{section}.src='lan'" not in joined, section
+    script = "\n".join(r.commands)
+    for section in (steps._FW_ALLOW_V6_LOCAL, steps._FW_BLOCK_V6, steps._FW_BLOCK_V6_DNS):
+        assert script.index("--boot-policy") < script.index(f"uci -q delete firewall.{section}")
+        assert f"uci set firewall.{section}" not in script
 
 
 def test_install_flow_runs_the_prerequisite_probes():
@@ -806,7 +801,7 @@ def test_install_flow_runs_the_prerequisite_probes():
     from installer import flows
 
     src = inspect.getsource(flows._install_on)
-    for name in ("ensure_tproxy", "ensure_iproute2", "ensure_ipset"):
+    for name in ("ensure_tproxy", "ensure_nft_guard", "ensure_iproute2", "ensure_ipset"):
         assert f"steps.{name}(router)" in src, name
     # Both hard stops must run before anything is deployed.
     assert src.index("ensure_iproute2") < src.index("deploy_source")
@@ -882,7 +877,7 @@ async def test_setup_firewall_removes_the_tun_era_zone():
     assert b"clamp-mss-to-pmtu" in body
 
 
-async def test_setup_firewall_blocks_ipv6_egress_and_wan_ui():
+async def test_setup_firewall_blocks_wan_ui():
     r = FakeRouter()
     await steps.setup_firewall(r)
     joined = "\n".join(r.commands)
@@ -890,11 +885,6 @@ async def test_setup_firewall_blocks_ipv6_egress_and_wan_ui():
     # WAN-input REJECT).
     assert "firewall.kitewrt_block_wan_ui=rule" in joined
     assert f"dest_port='{steps.WEB_UI_PORT}'" in joined
-    # Fail-closed IPv6 egress block — the data plane is IPv4-only, so forwarded
-    # LAN IPv6 must be dropped, not leaked around the tunnel.
-    assert "firewall.kitewrt_block_ipv6_egress=rule" in joined
-    assert "family='ipv6'" in joined
-    assert "dest='wan'" in joined  # lan→wan v6 drop (unique to this rule)
 
 
 async def test_uninstall_deletes_every_section_install_creates():
@@ -1068,29 +1058,6 @@ async def test_tproxy_missing_is_a_hard_failure(monkeypatch):
     assert fails and "TPROXY" in fails[0]
 
 
-async def test_firewall_blocks_ipv6_dns_to_the_router():
-    """The leak the egress DROP doesn't cover.
-
-    odhcpd advertises the router as a resolver over IPv6 and dnsmasq listens
-    on the LAN's v6 addresses. A client that picks the v6 resolver talks to the
-    router over IPv6 — that is INPUT, not FORWARD, so the lan→wan egress DROP
-    never sees it — and dnsmasq forwards the query to the ISP in cleartext
-    while the VPN is on and the IPv4 exit-IP check reads green. The capture
-    can't help: divert speaks iptables, not ip6tables.
-    """
-    r = FakeRouter()
-    await steps.setup_firewall(r)
-    joined = "\n".join(r.commands)
-    assert "firewall.kitewrt_block_ipv6_dns=rule" in joined
-    assert "kitewrt_block_ipv6_dns.family='ipv6'" in joined
-    assert "kitewrt_block_ipv6_dns.dest_port='53'" in joined
-    # REJECT, not DROP: clients must fail over to the IPv4 resolver at once
-    # (that path is captured) instead of waiting out a timeout.
-    assert "kitewrt_block_ipv6_dns.target='REJECT'" in joined
-    # IPv4 DNS must be untouched — it is the path we actually capture.
-    assert "kitewrt_block_ipv6_dns.family='ipv4'" not in joined
-
-
 # --- --probe ---------------------------------------------------------------
 
 
@@ -1256,29 +1223,6 @@ async def test_install_python_rejects_a_half_installed_interpreter():
     )
 
 
-async def test_the_ipv6_egress_block_does_not_depend_on_zone_membership():
-    """`dest='wan'` made fw4 render this as a jump into `drop_to_wan`, which
-    holds only the devices in the fw4 `wan` zone — so a v6 uplink outside that
-    zone left the chain EMPTY and the rule dropped nothing. Measured on stock
-    24.10: vpn_on true, last_apply.ok true, the exit-IP check green, and a LAN
-    client with a global v6 address getting 3/3 ping6 replies from the internet
-    while the proxy log stayed empty. The v4 capture derives its uplink from the
-    actual default route; this derived it from zone membership, and the two
-    disagree the moment a second uplink or a tunnel lands elsewhere."""
-    seen: list[str] = []
-    await steps.setup_firewall(FakeRouter(lambda cmd: (seen.append(cmd), (0, "", ""))[1]))
-    script = "\n".join(seen)
-
-    assert "kitewrt-block-ipv6-egress" in script
-    assert f"firewall.{steps._FW_BLOCK_V6}.dest='*'" in script, (
-        "scoping the v6 drop to a zone is what made it a no-op"
-    )
-    # ...and the local-traffic escape hatch must come first, or a blanket
-    # forward DROP also cuts routed LAN-to-guest v6, which is not egress.
-    assert script.index("kitewrt-allow-ipv6-local") < script.index("kitewrt-block-ipv6-egress")
-    assert "fc00::/7" in script
-
-
 def test_the_offline_readme_names_the_versions_actually_pinned():
     """These literals have drifted twice. `installer/artifacts/README.md` hands
     the reader copy-paste `curl` commands for the exact tarballs to pre-place,
@@ -1323,27 +1267,124 @@ async def test_the_tproxy_step_names_only_what_it_installs():
 # --- self-restore after a firmware upgrade -------------------------------------
 
 
-def test_restore_kit_runs_the_installer_from_where_it_is_unpacked(tmp_path):
-    """The kit must unpack into a tree where `python3 -m installer --local`
-    finds both the installer and the daemon source it deploys."""
-    import io
-    import tarfile
-    from pathlib import Path
-
-    from installer import flows
-
+def test_restore_bootstrap_only_ships_the_installer():
     repo = Path(steps.__file__).resolve().parent.parent
-    kit = steps.build_restore_kit(repo / "installer", repo / "kitewrt")
-    assert steps.build_restore_kit(repo / "installer", repo / "kitewrt") == kit  # deterministic
+    kit = steps.build_restore_bootstrap(repo / "installer")
+    assert steps.build_restore_bootstrap(repo / "installer") == kit
     with tarfile.open(fileobj=io.BytesIO(kit), mode="r:gz") as tar:
         names = tar.getnames()
-    assert "installer/__main__.py" in names
-    assert "installer/resources/kitewrt.init" in names
-    assert "kitewrt/api.py" in names and "kitewrt/guard.sh" in names
-    assert any(n.startswith("kitewrt/static/") for n in names)
+    assert "installer/recovery.py" in names
+    assert "installer/resources/restore.sh" in names
+    assert all(n.startswith("installer/") for n in names)
     assert not any("__pycache__" in n or n.startswith("installer/artifacts") for n in names)
-    assert len(kit) < 2_000_000  # it lives in /etc, inside every sysupgrade backup
-    assert flows._local_kitewrt_dir().name == "kitewrt"
+
+
+def test_failed_recovery_refresh_preserves_the_published_snapshot(tmp_path, monkeypatch):
+    from installer import recovery
+
+    root = tmp_path / "device"
+    app = root / recovery.APP
+    installed = [
+        app / "kitewrt/__main__.py",
+        app / "vendor/fastapi/__init__.py",
+        root / "usr/bin/sing-box",
+        *(root / "etc/init.d" / s for s in recovery.SERVICES),
+        app / "python-3.15.2-20261026/bin/python3",
+    ]
+    for p in installed:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("deployed")
+    (app / "python").symlink_to("python-3.15.2-20261026")
+    helper = tmp_path / "installer"
+    helper.mkdir()
+    (helper / "recovery.py").write_text("bootstrap")
+    (app / "kitewrt/__pycache__").mkdir()
+    (root / "etc/sing-box").mkdir()
+    (root / "etc/sing-box/config.json").write_text("private")
+    dest = tmp_path / "restore"
+    recovery.snapshot(root, dest, helper)
+    pointer = (dest / "current").read_text()
+    digest = pointer.split()[0]
+    archive = dest / f"kit-{digest}.tgz"
+    assert recovery._digest(archive) == digest
+    with tarfile.open(archive, "r:gz") as tar:
+        assert all(str(p.relative_to(root)) in tar.getnames() for p in installed)
+        assert tar.getmember(str(recovery.APP / "python")).linkname == "python-3.15.2-20261026"
+        assert not any("__pycache__" in n or "config.json" in n for n in tar.getnames())
+
+    abandoned = dest / ".kitewrt-stage-interrupted"
+    abandoned.mkdir()
+    (abandoned / "kit.tgz").write_bytes(b"partial")
+    unrelated = dest / "user-backup"
+    unrelated.mkdir()
+    (dest / ".kitewrt-stage-link").symlink_to(unrelated)
+    installed[0].write_text("updated")
+    with monkeypatch.context() as m:
+
+        def fail(_path):
+            raise OSError("readback error")
+
+        m.setattr(recovery, "_digest", fail)
+        with pytest.raises(OSError, match="readback"):
+            recovery.snapshot(root, dest, helper)
+    assert not abandoned.exists()
+    assert unrelated.is_dir()
+    assert (dest / ".kitewrt-stage-link").is_symlink()
+    assert (dest / "current").read_text() == pointer
+    assert recovery._digest(archive) == digest
+
+    recovery.snapshot(root, dest, helper)
+    new_digest = (dest / "current").read_text().split()[0]
+    assert new_digest != digest
+    assert list(dest.glob("kit-*.tgz")) == [dest / f"kit-{new_digest}.tgz"]
+
+
+def test_snapshot_boot_checks_digest_before_replacing_runtime(tmp_path):
+    from installer import recovery
+
+    origin = tmp_path / "source-router"
+    dest = tmp_path / "reset-router"
+    store = dest / "etc/kitewrt/restore"
+    app = origin / recovery.APP
+    files = [
+        app / "kitewrt/__main__.py",
+        app / "vendor/fastapi/__init__.py",
+        *(origin / "etc/init.d" / s for s in recovery.SERVICES),
+        origin / "usr/bin/sing-box",
+    ]
+    for p in files:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("deployed")
+    python = app / "python-3.15.2-20261026/bin/python3"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\ntest \"$*\" = '-B -m installer.recovery finish'\n")
+    python.chmod(0o755)
+    (app / "python").symlink_to("python-3.15.2-20261026")
+    helper = tmp_path / "installer"
+    helper.mkdir()
+    recovery.snapshot(origin, store, helper)
+    for d in ["etc/init.d", "usr/bin", "usr/lib", "etc/kitewrt/data"]:
+        (dest / d).mkdir(parents=True, exist_ok=True)
+    (dest / "etc/kitewrt/data/state.json").write_text("{}")
+    boot = (Path(steps.__file__).parent / "resources/restore.sh").read_text()
+    # Redirect absolute on-device destinations (archive member names stay relative).
+    boot = re.sub(
+        r'(\s|=)("?)(/(?:usr|etc)/)',
+        lambda match: match[1] + match[2] + str(dest) + match[3],
+        boot,
+    )
+    probe = tmp_path / "boot.sh"
+    probe.write_text(boot)
+    archive = next(store.glob("kit-*.tgz"))
+    intact = archive.read_bytes()
+    archive.write_bytes(intact[:-20])
+    assert subprocess.run(["sh", str(probe), "--snapshot"]).returncode != 0
+    assert not (dest / "usr/bin/sing-box").exists()
+    archive.write_bytes(intact)
+    subprocess.run(["sh", str(probe), "--snapshot"], check=True)
+    assert (dest / "usr/bin/sing-box").read_text() == "deployed"
+    assert (dest / recovery.APP / "python/bin/python3").is_file()
+    assert not (store / "restore-pending").exists()
 
 
 async def test_restore_kit_and_hook_are_installed_and_uninstalled():

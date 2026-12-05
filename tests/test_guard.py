@@ -77,6 +77,7 @@ class Rig:
             f'echo "iptables $*" >> {log}\n'
             'case "$*" in *"-S PREROUTING"*) echo "-A PREROUTING -j kitewrt_tproxy";; esac',
         )
+        _exe(bin_ / "nft", f'echo "nft $*" >> {log}\n[ "$1" = -f ] && cat >> {log}')
         _exe(bin_ / "curl", f"[ -e {self.alive} ]")
         _exe(bin_ / "logger", f'echo "logger $*" >> {log}')
         _exe(bin_ / "uhttpd", "exit 0")
@@ -147,7 +148,7 @@ def test_vpn_on_and_unrecoverable_holds_the_lan_offline_and_shows_the_page(rig):
     assert "ssd" in calls and "uhttpd" in calls  # emergency page started
     assert "held offline" in r.event()
     page = (r.tmp / "page" / "index.html").read_text()
-    assert "Turn the VPN off" in page
+    assert "Turn VPN off and release the LAN" in page
 
 
 def test_vpn_off_and_unrecoverable_releases_the_lan(rig):
@@ -189,7 +190,7 @@ def _cgi(r: Rig, **env) -> subprocess.CompletedProcess:
 def test_the_page_button_turns_the_vpn_off_and_releases_the_lan(rig):
     r = rig(vpn_on=True, recover_ok=False)
     out = _cgi(r, REQUEST_METHOD="POST", HTTP_ORIGIN="http://192.168.8.1:8088")
-    assert "internet works without it" in out.stdout
+    assert "LAN cleanup completed" in out.stdout
     assert '"vpn_on": false' in r.state.read_text()
     assert oct(r.state.stat().st_mode & 0o777) == "0o600"  # credentials file
     calls = r.log.read_text()

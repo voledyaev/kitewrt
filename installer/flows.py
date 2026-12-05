@@ -95,6 +95,27 @@ def _resource(name: str) -> bytes:
     return resources.files("installer.resources").joinpath(name).read_bytes()
 
 
+async def _refresh_recovery(router: Router) -> None:
+    await steps.install_restore_kit(
+        router,
+        steps.build_restore_bootstrap(Path(__file__).resolve().parent),
+        _resource("restore.sh"),
+        _resource("restore.uci-defaults"),
+    )
+
+
+async def do_refresh_recovery(host: str, user: str, password: str, *, port: int = 22) -> None:
+    router = await _connect(host, user, password, port)
+    try:
+        await router.run(
+            "curl -fsS --max-time 4 http://127.0.0.1:8088/api/health >/dev/null", check=True
+        )
+        await steps.install_sysupgrade_keep(router)
+        await _refresh_recovery(router)
+    finally:
+        await router.close()
+
+
 async def do_install(
     host: str,
     user: str,
@@ -128,6 +149,7 @@ async def _install_on(router: Router, label: str, artifacts_dir: Path | str | No
         _report_artifacts(artifacts_dir, goarch)
         await steps.ensure_iptables(router)
         await steps.ensure_tproxy(router)
+        await steps.ensure_nft_guard(router)
         await steps.ensure_iproute2(router)
         await steps.ensure_ipset(router)
         await steps.ensure_bbr(router)
@@ -152,18 +174,14 @@ async def _install_on(router: Router, label: str, artifacts_dir: Path | str | No
             router, _singbox_init_bytes(), _kitewrt_init_bytes(), _resource("kitewrt-guard.init")
         )
         await steps.install_sysupgrade_keep(router)
-        await steps.install_restore_kit(
-            router,
-            steps.build_restore_kit(Path(__file__).resolve().parent, _local_kitewrt_dir()),
-            _resource("restore.sh"),
-            _resource("restore.uci-defaults"),
-        )
 
         print("\n[5/6] Configuring firewall...")
         await steps.setup_firewall(router)
 
         print("\n[6/6] Starting daemon...")
         await steps.start_daemon(router)  # hard-fails if the daemon never gets healthy
+
+        await _refresh_recovery(router)
 
         # Only reached when every step (incl. a healthy daemon) succeeded.
         print("\n  ✓ Done.")

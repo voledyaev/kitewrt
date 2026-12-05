@@ -9,8 +9,8 @@ import {
   STALE_AFTER_MS,
   captureAgeMs,
   health,
+  captureForIntent,
   proxyDownDwellElapsed,
-  type Capture,
   type Health,
 } from "./health";
 import { useStore } from "./store";
@@ -21,13 +21,10 @@ export interface HealthView {
   ageMs: number | null;
   /** The reading exists but has expired. Rendered next to the claim. */
   stale: boolean;
-  /** What the reading is worth *after* staleness — this, not `metrics.capture`,
-   *  is what the path drawing must use. */
-  capture: Capture;
 }
 
 export function useHealth(): HealthView {
-  const { state, metrics, proxyDown: evidence } = useStore();
+  const { state, metrics, vpnChangedAt, proxyDown: evidence } = useStore();
   const vpnOn = state?.vpn_on ?? false;
   // Re-render is externally driven: a frame arrives ~1/s over the WebSocket
   // (2 s polling), and the store's 15 s clock covers the case where they stop.
@@ -36,9 +33,14 @@ export function useHealth(): HealthView {
   // Both the seconds AND the frames — see proxyDownDwellElapsed.
   const proxyDown = proxyDownDwellElapsed(evidence, metrics.received_at ?? 0);
   return {
-    h: health({ vpnOn, capture: metrics.capture, ageMs: ageMs ?? 0, proxyDown }),
+    h: health({
+      vpnOn,
+      lastApplyFailed: state?.last_apply?.ok === false,
+      capture: captureForIntent(metrics, vpnChangedAt),
+      ageMs: ageMs ?? 0,
+      proxyDown,
+    }),
     ageMs,
     stale,
-    capture: stale ? null : metrics.capture,
   };
 }

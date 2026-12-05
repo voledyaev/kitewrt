@@ -125,7 +125,7 @@ async def test_watchdog_capture_requires_confirmed_intended_proxy(tmp_path, obse
 
     state = SimpleNamespace(egress_revision=1)
     state.snapshot = lambda: SimpleNamespace(vpn_on=True)
-    svc = SimpleNamespace(ensure_capture=AsyncMock(return_value=True))
+    svc = SimpleNamespace(capture_enabled=False, ensure_capture=AsyncMock(return_value=True))
     clash = SimpleNamespace(current=AsyncMock(return_value=observed))
     deps = dataplane.SingBoxWatchdogDeps(state, svc, clash)
     original = dataplane.active_tag
@@ -147,7 +147,7 @@ async def test_watchdog_capture_rejects_stale_selector_snapshot(monkeypatch):
         state.egress_revision += 1
         return "proxy"
 
-    svc = SimpleNamespace(ensure_capture=AsyncMock(return_value=True))
+    svc = SimpleNamespace(capture_enabled=False, ensure_capture=AsyncMock(return_value=True))
     deps = dataplane.SingBoxWatchdogDeps(state, svc, SimpleNamespace(current=current))
     monkeypatch.setattr(dataplane, "active_tag", lambda snap: "proxy")
     assert not await deps.ensure_capture()

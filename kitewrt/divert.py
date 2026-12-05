@@ -68,6 +68,7 @@ import time
 from collections.abc import Sequence
 
 from kitewrt import killswitch
+from kitewrt.iptables import parse_chain_rules
 from kitewrt.process import OutputLimitError, communicate, wait_process
 
 logger = logging.getLogger(__name__)
@@ -401,18 +402,6 @@ def _nat_guard_rule(mark: int) -> list[str]:
     ]
 
 
-def _nat_rules(dump: str) -> list[list[str]]:
-    rules = []
-    for line in dump.splitlines():
-        try:
-            parts = shlex.split(line)
-        except ValueError:
-            continue
-        if parts[:2] == ["-A", "PREROUTING"]:
-            rules.append(parts[2:])
-    return rules
-
-
 def _owned_nat_guard(spec: Sequence[str]) -> bool:
     return any(spec[i : i + 2] == ["--comment", _NAT_GUARD_COMMENT] for i in range(len(spec) - 1))
 
@@ -432,7 +421,7 @@ def _exact_nat_guard(spec: Sequence[str], mark: int) -> bool:
 
 
 def _nat_guard_matches(dump: str, mark: int) -> bool:
-    rules = _nat_rules(dump)
+    rules = parse_chain_rules(dump, "PREROUTING")
     return (
         bool(rules)
         and _exact_nat_guard(rules[0], mark)
@@ -455,7 +444,7 @@ async def _ensure_nat_guard(mark: int) -> bool:
         return False
     if _nat_guard_matches(dump, mark):
         return True
-    rules = _nat_rules(dump)
+    rules = parse_chain_rules(dump, "PREROUTING")
     strays = [rule for rule in rules if _owned_nat_guard(rule) and not _exact_nat_guard(rule, mark)]
     if await _ipt(["-t", "nat", "-I", "PREROUTING", "1", *_nat_guard_rule(mark)]) != 0:
         logger.error("divert: could not protect captured traffic from NAT rewrites")
@@ -477,7 +466,7 @@ async def _remove_nat_guard() -> bool:
         logger.warning("divert: could not read NAT guard for cleanup")
         return False
     ok = True
-    for rule in _nat_rules(dump):
+    for rule in parse_chain_rules(dump, "PREROUTING"):
         if _owned_nat_guard(rule) and await _ipt(["-t", "nat", "-D", "PREROUTING", *rule]) != 0:
             logger.warning("divert: could not remove our NAT guard")
             ok = False
@@ -1230,18 +1219,6 @@ async def _routing_matches(mark: int) -> bool | None:
     return None if table is None else _local_table_matches(table)
 
 
-def _input_rules(dump: str) -> list[list[str]]:
-    result = []
-    for line in dump.splitlines():
-        try:
-            fields = shlex.split(line)
-        except ValueError:
-            continue
-        if fields[:2] == ["-A", "INPUT"]:
-            result.append(fields[2:])
-    return result
-
-
 def _owned_input_accept(rule: Sequence[str]) -> bool:
     return any(
         rule[i : i + 2] == ["--comment", _INPUT_ACCEPT_COMMENT] for i in range(len(rule) - 1)
@@ -1289,7 +1266,7 @@ def _input_guard_prefix(rules: Sequence[list[str]], mark: int) -> int | None:
 
 
 def _input_accept_matches(dump: str, mark: int) -> bool:
-    rules = _input_rules(dump)
+    rules = parse_chain_rules(dump, "INPUT")
     prefix = _input_guard_prefix(rules, mark)
     return (
         prefix is not None
@@ -1312,7 +1289,7 @@ async def _ensure_input_accept(mark: int) -> bool:
         return False
     if _input_accept_matches(dump, mark):
         return True
-    rules = _input_rules(dump)
+    rules = parse_chain_rules(dump, "INPUT")
     prefix = _input_guard_prefix(rules, mark)
     if prefix is None:
         logger.error("divert: runtime INPUT guard is malformed or displaced; preserving it")

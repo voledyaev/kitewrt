@@ -15,8 +15,8 @@ that keep biting, [docs/openwrt-notes.md](./docs/openwrt-notes.md).
 │  kitewrt — Python installer (asyncssh).                │
 │  SSH (root) → opkg python3, uv-installed deps,         │
 │  fetch sing-box,                                       │
-│  deploy kitewrt/, write procd inits, set the fw3 MSS   │
-│  clamp + IPv6 blocks, start the daemon.                │
+│  deploy kitewrt/, write procd inits, configure the     │
+│  MSS clamp and WAN UI rule, start the daemon.          │
 └────────────────┬───────────────────────────────────────┘
                  │ SSH :22 (plain shell, real exit codes)
                  ▼
@@ -162,7 +162,8 @@ prefix — 21,619 of them on a real router, which took it down.
 
 The daemon owns this chain, not the installer: it is runtime state that a
 `/etc/init.d/firewall restart` flushes, so the watchdog re-asserts it every
-tick. The installer's fw3 work is only an MSS clamp and two IPv6 blocks.
+tick. The installer configures the MSS clamp and WAN UI rule. The daemon owns
+the separate VPN-only nftables forwarding and DNS guards, including IPv6.
 
 ## Components
 
@@ -209,13 +210,13 @@ config is a derived artifact — only `state.json` is authoritative.
 without a router. Every server across every subscription is materialized as an
 outbound (composite `subscription/server` tag), with the selector listing them
 all plus `direct`. `service.py` serialises the config (atomic write) and
-restarts the process. Server switching / on-off never call this — they go
-through the Clash API. The config is rewritten only on a structural change.
+restarts the process. A server switch can use the live selector. Off removes capture and stops
+sing-box; On starts it with the current configuration.
 
 ### Live switching — `kitewrt/singbox/clash.py`
 
 sing-box exposes a Clash-compatible API on `127.0.0.1:9090`. The selector's
-membership is `[<server tags…>, direct]`; on/off and country are a single
+membership is `[<server tags…>, direct]`; choosing another node in the running configuration uses a single
 `select` call. The client also URL-delay-tests an outbound (the data behind
 "⚡ Fastest"), lists registered proxies (used to wait out a post-reload warmup
 before delay-testing), reports health (used by the watchdog), and streams live
@@ -234,7 +235,7 @@ fastest node the active server (a live `select`, like a manual pick).
 
 A server's outbound is only dialable once it's in the *running* config, but
 adding a subscription deliberately skips the reload (so it doesn't disrupt the
-live connection) and with the VPN off sing-box may not be running at all. So the
+live connection). Delay tests require On. The
 route first calls `dataplane.ensure_materialized` — reload only when the running
 structure is stale or sing-box is down — then waits for the per-outbound proxy
 entries to register before testing. Concurrency is capped (5) so a wide burst of
@@ -286,13 +287,8 @@ service. procd's `respawn` also covers hard crashes; the watchdog adds the
 wedged-control-plane case, the flushed-capture case and the
 selector-on-the-wrong-outbound case.
 
-Two branches exist for states the VPN switch alone cannot describe. With the VPN
-*off* but the capture gone and sing-box still running, it recycles the process
-once — re-asserting the capture was measured not to clear sing-box's stale
-transparent UDP sockets, which black-hole LAN DNS. And when sing-box has failed
-to restart `_GIVE_UP_AFTER` times *with the VPN off*, it removes the capture (and
-stops sing-box, so a later respawn cannot recreate the DNS half-state), so
-a dead listener does not hold the LAN hostage.
+With VPN off, the watchdog removes any leftover capture or managed process.
+An explicit Off takes precedence over a delayed restart or a node test.
 
 **With the VPN on, a dead data plane stays dark — by design — but never
 silently, and never stuck.** Dropping beats leaking real traffic to the ISP, so
@@ -308,10 +304,9 @@ the capture stays. What changed after a live outage:
 - A failed restart retries **without** `cache.db` — quarantined, not deleted,
   and restored if that does not help. Deleting it on any failure is what turned
   a dead node into a permanent outage back when the cache held the rule-sets.
-- **Turning the VPN off always gives plain internet.** If sing-box is not
-  running, or cannot be switched to `direct`, the off-apply takes the capture
-  down and stops sing-box instead of reporting ok over a dark LAN. There is no
-  fake-IP map left to preserve once the process is gone.
+- Explicit Off releases KiteWrt interception and restores ordinary forwarding
+  and DNS. FakeIP replies have TTL 0. For a known dedicated VPN endpoint, LAN
+  DNS returns the same real IPv4 address as the forwarding bypass.
 
 `kitewrt/guard.sh` covers the one case none of that can: the daemon itself
 gone. It runs as a second procd instance; after three minutes of "capture
@@ -322,11 +317,6 @@ as designed, and the guard serves an emergency page on `:8088` (uhttpd + a
 `sh` CGI — no Python) saying so, with one button: turn the VPN off. It retries
 the daemon every few minutes, and what happened is shown on the dashboard
 once the daemon is back.
-
-A VPN-off apply only falls back to "no sing-box" after waiting out any restart
-in flight (one process-operation lock shared with the watchdog) and three bad
-readings in a row; a single failed Clash call once stopped a sing-box that was
-seconds from healthy.
 
 ### Switching servers
 
@@ -383,7 +373,7 @@ under the selected runtime, and activates them after the old daemon stops → fe
 the sing-box binary (SHA-256 pinned; dynamically glibc-linked on x86-64 and
 aarch64, so a musl box gets a loader shim — the armv7 build has no `PT_INTERP`
 at all and needs none) → deploy `kitewrt/` to `/usr/lib/kitewrt` → install procd inits + the
-`keep.d` entry → fw3 MSS clamp + IPv6 blocks → start. Idempotent, but only
+`keep.d` entry → MSS clamp + WAN UI rule → start. Idempotent, but only
 sing-box is genuinely *skipped* on a re-run — the dependency install repeats
 every time (`--no-cache`), so a re-run is ~a minute, not seconds.
 

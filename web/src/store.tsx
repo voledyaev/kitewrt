@@ -17,6 +17,7 @@ import type { AppState, MetricsFrame } from "./types";
 interface Store {
   state: AppState | null;
   metrics: MetricsFrame;
+  vpnChangedAt: number | null;
   /** Evidence that sing-box is unreachable while the VPN is on: when it
    *  started, and how many delivered frames have said so. Both matter — see
    *  PROXY_DOWN_MIN_FRAMES. */
@@ -59,7 +60,8 @@ export function useStore(): Store {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AppState | null>(null);
+  const [state, setSnapshot] = useState<AppState | null>(null);
+  const [vpnChangedAt, setVpnChangedAt] = useState<number | null>(null);
   const [metrics, setMetrics] = useState<MetricsFrame>(emptyMetrics);
   const [proxyDown, setProxyDown] = useState<ProxyDownEvidence | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -78,15 +80,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const wsRef = useRef(wsConnected);
   const busyRef = useRef(busy);
   useEffect(() => {
-    stateRef.current = state;
     wsRef.current = wsConnected;
     busyRef.current = busy;
-    if (state?.applying) {
-      if (applyingSinceRef.current == null) applyingSinceRef.current = Date.now();
-    } else {
-      applyingSinceRef.current = null;
-    }
   });
+
+  const setState = useCallback((next: AppState) => {
+    if (stateRef.current && stateRef.current.vpn_on !== next.vpn_on) {
+      setVpnChangedAt(Date.now());
+      setProxyDown(null);
+    }
+    applyingSinceRef.current = next.applying ? applyingSinceRef.current ?? Date.now() : null;
+    stateRef.current = next;
+    setSnapshot(next);
+  }, []);
 
   const applyMetrics = useCallback((m: MetricsFrame | null) => {
     // Stamp arrival. Without it a dropped WebSocket leaves the last frame in
@@ -139,7 +145,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       // user still needs: the last thing we knew, with its age beside it.
       setLoadFailed((prev) => (stateRef.current ? "" : msg || prev || "failed"));
     }
-  }, []);
+  }, [setState]);
 
   // Tick a counter so relative timestamps ("2m ago") re-render on their own.
   useEffect(() => {
@@ -197,7 +203,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (retry) clearTimeout(retry);
       sock?.close();
     };
-  }, [applyMetrics, refresh]);
+  }, [applyMetrics, refresh, setState]);
 
   // State poll fallback — dormant while the WS is up. Faster cadence while an
   // apply is in flight so the "applying…" state clears promptly.
@@ -251,7 +257,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setBusy(false);
       }
     },
-    [],
+    [setState],
   );
 
   // Manual retry for the "never loaded" screen. The poll behind it keeps
@@ -273,7 +279,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } finally {
       setTestingSubId("");
     }
-  }, []);
+  }, [setState]);
 
   // Like testSubscription, but scoped to the auto-select action: it delay-tests
   // every server through the proxy then switches to the fastest, so it runs a
@@ -288,9 +294,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } finally {
       setAutoSelectingSubId("");
     }
-  }, []);
+  }, [setState]);
 
   const store: Store = {
+    vpnChangedAt,
     state,
     metrics,
     proxyDown,

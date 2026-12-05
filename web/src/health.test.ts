@@ -16,6 +16,7 @@ import {
   PROXY_DOWN_MIN_FRAMES,
   STALE_AFTER_MS,
   captureAgeMs,
+  captureForIntent,
   health,
   mayShowOnboarding,
   proxyDownDwellElapsed,
@@ -29,7 +30,7 @@ import type { MetricsFrame } from "./types";
 
 /** The one sentence that asserts the user is protected. Nothing else in the
  *  module may say it, and this test's job is to prove that. */
-const CAPTURED_CLAIM = "Everything leaving this LAN goes through the tunnel.";
+const CAPTURED_CLAIM = "LAN capture is active.";
 
 /* ===========================================================================
    1. The truth table
@@ -73,15 +74,15 @@ type Row = [
 const TRUTH: Row[] = [
   // vpn    capture       age       proxy         level      code           covered  loud   action
   ["on",  "true",      "fresh",  "answering",  "secure",  "CAPTURED",     true,   false, null       ],
-  ["on",  "true",      "fresh",  "silent",     "caution", "NO LISTENER",  false,  true,  "stop"     ],
+  ["on",  "true",      "fresh",  "silent",     "caution", "PROXY UNRESPONSIVE",  false,  true,  "stop"     ],
   // A reading too old to be evidence is not a downgraded claim — it is no
   // claim. Both of these were CAPTURED once, on a frame that stopped arriving.
   ["on",  "true",      "stale",  "answering",  "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   ["on",  "true",      "stale",  "silent",     "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   // Verified absent. A dead proxy does not soften this: nothing is being
   // diverted into it, so the traffic is not black-holed, it is on the ISP.
-  ["on",  "false",     "fresh",  "answering",  "alarm",   "LEAKING",      false,  true,  "reassert" ],
-  ["on",  "false",     "fresh",  "silent",     "alarm",   "LEAKING",      false,  true,  "reassert" ],
+  ["on",  "false",     "fresh",  "answering",  "alarm",   "NO CAPTURE",      false,  true,  "reassert" ],
+  ["on",  "false",     "fresh",  "silent",     "alarm",   "NO CAPTURE",      false,  true,  "reassert" ],
   ["on",  "false",     "stale",  "answering",  "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   ["on",  "false",     "stale",  "silent",     "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   // The read failed. Age is meaningless — a failed read does not become more
@@ -96,28 +97,23 @@ const TRUTH: Row[] = [
   ["on",  "undefined", "fresh",  "silent",     "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   ["on",  "undefined", "stale",  "answering",  "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
   ["on",  "undefined", "stale",  "silent",     "unknown", "UNVERIFIED",   false,  true,  "reassert" ],
-  // VPN off is deliberately ONE state, not two. A capture still installed with
-  // the VPN off is the designed behaviour (sing-box dials those connections
-  // out directly), so it must not fire an alarm on every single off — and a
-  // capture with a *dead* sing-box behind it, which really would black-hole
-  // the LAN, is invisible from here: the daemon publishes `available: false`
-  // unconditionally once vpn_on is false, without ever asking sing-box.
-  ["off", "true",      "fresh",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "true",      "fresh",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "true",      "stale",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "true",      "stale",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "false",     "fresh",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "false",     "fresh",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "false",     "stale",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "false",     "stale",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "null",      "fresh",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "null",      "fresh",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "null",      "stale",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "null",      "stale",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "undefined", "fresh",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "undefined", "fresh",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "undefined", "stale",  "answering",  "off",     "DIRECT",       false,  false, "start"    ],
-  ["off", "undefined", "stale",  "silent",     "off",     "DIRECT",       false,  false, "start"    ],
+  // Only a fresh absent capture confirms that Off released the LAN.
+  ["off", "true",      "fresh",  "answering",  "caution", "CAPTURE PRESENT",  false,  true,  "stop" ],
+  ["off", "true",      "fresh",  "silent",     "caution", "CAPTURE PRESENT",  false,  true,  "stop" ],
+  ["off", "true",      "stale",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "true",      "stale",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "false",     "fresh",  "answering",  "off",     "OFF",              false,  false, null ],
+  ["off", "false",     "fresh",  "silent",     "off",     "OFF",              false,  false, null ],
+  ["off", "false",     "stale",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "false",     "stale",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "null",      "fresh",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "null",      "fresh",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "null",      "stale",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "null",      "stale",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "undefined", "fresh",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "undefined", "fresh",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "undefined", "stale",  "answering",  "unknown", "UNVERIFIED",       false,  true,  "stop" ],
+  ["off", "undefined", "stale",  "silent",     "unknown", "UNVERIFIED",       false,  true,  "stop" ],
 ];
 
 /** Comfortably inside the window; the boundary gets its own tests below. */
@@ -181,12 +177,6 @@ describe("no cell claims protection it has not verified", () => {
     }
   });
 
-  it("never claims coverage while the VPN is off, whatever the capture says", () => {
-    for (const { row, h } of cells) {
-      if (row[0] === "off") expect(h.covered).toBe(false);
-    }
-  });
-
   it("never leaves a loud state without a way out of it", () => {
     // A full-width alarm the user cannot act on is a dead end, and the two
     // states that shout are exactly the ones where doing nothing is costly.
@@ -210,12 +200,19 @@ describe("no cell claims protection it has not verified", () => {
     expect(blackHole.action).toEqual({ label: "Turn VPN off", kind: "stop" });
   });
 
+  it("keeps an Off retry when capture is gone but firewall release failed", () => {
+    const h = health({ vpnOn: false, capture: false, ageMs: FRESH_MS, proxyDown: false, lastApplyFailed: true });
+    expect(h.code).toBe("OFF UNCONFIRMED");
+    expect(h.action).toEqual({ label: "Retry VPN off", kind: "stop" });
+    expect(mayShowOnboarding(false, h.level)).toBe(false);
+  });
+
   it("explains the still-installed capture in the off state, and only there", () => {
     const off = (capture: Capture) =>
-      health({ vpnOn: false, capture, ageMs: FRESH_MS, proxyDown: false }).detail;
-    expect(off(true)).toContain("capture is still installed");
-    expect(off(false)).toContain("No capture rules are installed");
-    expect(off(null)).toContain("could not be read");
+      health({ vpnOn: false, capture, ageMs: FRESH_MS, proxyDown: false }).code;
+    expect(off(true)).toBe("CAPTURE PRESENT");
+    expect(off(false)).toBe("OFF");
+    expect(off(null)).toBe("UNVERIFIED");
   });
 });
 
@@ -257,7 +254,6 @@ describe("staleness", () => {
   it("says in words that the reading is memory, with its age", () => {
     const h = health({ ...fresh, ageMs: 120_000 });
     expect(h.detail).toContain("120s old");
-    expect(h.detail).toContain("memory, not observation");
   });
 
   it("cannot go stale on a reading that was never a claim", () => {
@@ -267,7 +263,7 @@ describe("staleness", () => {
     for (const capture of [null, undefined] as Capture[]) {
       const h = health({ vpnOn: true, capture, ageMs: 10 * STALE_MS, proxyDown: false });
       expect(h.level).toBe("unknown");
-      expect(h.detail).not.toContain("memory, not observation");
+      expect(h.detail).not.toContain("old.");
     }
   });
 
@@ -278,6 +274,14 @@ describe("staleness", () => {
     expect(STALE_AFTER_MS).toBeGreaterThan(2 * 30_000);
     expect(STALE_AFTER_MS).toBeLessThan(4 * 30_000);
   });
+});
+
+it("waits for a post-toggle firewall reading, including across cached frames", () => {
+  const frame: MetricsFrame = { available: true, capture: true, capture_age_s: 6, received_at: 20_000 };
+  expect(captureForIntent(frame, 15_000)).toBeNull();
+  expect(captureForIntent({ ...frame, capture_age_s: 1 }, 15_000)).toBe(true);
+  expect(captureForIntent({ ...frame, capture_age_s: undefined }, 15_000)).toBeNull();
+  expect(captureForIntent(frame, null)).toBe(true);
 });
 
 describe("captureAgeMs", () => {

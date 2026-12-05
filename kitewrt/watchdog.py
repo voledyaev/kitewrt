@@ -18,12 +18,9 @@ Failure mode is important and fails closed in both phases:
   kitewrt.killswitch now covers only the boot window, before any capture
   exists.)
 
-The capture itself fails *open*: on fw3, `/etc/init.d/firewall restart` rebuilds
-the mangle table and takes our chain with it, after which traffic goes direct
-with nothing black-holed and nobody complaining. (Measured on fw4 it does not —
-fw4 rebuilds only `table inet fw4` while our chain lives in `table ip mangle` —
-so this trigger is much rarer there.) Re-asserting the capture every healthy
-tick is what heals it, and step 3 below reports a failure to do so.
+A firewall restart can remove the capture hook. The independent On-mode
+forwarding guard stays in place while the watchdog rebuilds interception.
+Explicit Off stops the service and releases both capture and forwarding policy.
 
 The watchdog does NOT go through the apply pipeline: a recovery restart
 doesn't need to re-write the sing-box config, since the only thing that
@@ -38,15 +35,9 @@ import contextlib
 import logging
 from typing import Protocol
 
-from kitewrt.off_mode import full_stop_on_off
 from kitewrt.state import now_iso
 
 logger = logging.getLogger(__name__)
-
-# Failed restarts to tolerate before un-capturing a LAN that the VPN is not
-# even supposed to be protecting. Backoff makes this several minutes of real
-# time, which is long enough that a transient failure won't trip it.
-_GIVE_UP_AFTER = 3
 
 # Consecutive ticks the watchdog will stand down for an in-flight apply before
 # supervising anyway. At the 30 s interval that is five minutes — far longer
@@ -80,6 +71,7 @@ class WatchdogDeps(Protocol):
     # Does the process exist at all — weaker than `is_running`, which also
     # requires a healthy Clash API.
     async def process_alive(self) -> bool: ...
+    def off_cleanup_pending(self) -> bool: ...
     async def remove_capture(self) -> None: ...
     async def report_capture_lost(self, since: str) -> bool: ...
     # A gap that the same tick already healed — recorded, but not as a fault.
@@ -145,12 +137,6 @@ class Watchdog:
         # Whether we've looked for a banner left behind by a previous process.
         # `last_error` outlives the daemon; `_capture_lost` does not.
         self._banner_checked = False
-        # Whether this episode of "sing-box up, capture gone" has already had
-        # its one repair attempt. That branch returns 0, which resets the
-        # caller's failure counter, so it gets no backoff and no give-up —
-        # without this latch a persistent failure recycles sing-box every tick,
-        # forever.
-        self._hybrid_recycled = False
         # Consecutive ticks stood down for an in-flight apply. See _MAX_DEFERRALS.
         self._deferred = 0
         # Whether each watchdog fault is on the dashboard: True / False / None
@@ -244,68 +230,16 @@ class Watchdog:
                 self._deferred = 0
             capture_up = await self._deps.capture_installed()
             self._deps.record_capture_state(capture_up)
-            if not self._deps.vpn_on() and full_stop_on_off():
-                if capture_up or await self._deps.process_alive() or failures:
+            if not self._deps.vpn_on():
+                if (
+                    self._deps.off_cleanup_pending()
+                    or capture_up
+                    or await self._deps.process_alive()
+                    or failures
+                ):
                     await self._deps.remove_capture()
                 self._down_streak = 0
                 self._unreachable_streak = 0
-                return 0
-            if capture_up:
-                # A capture we can see ends the episode, so the next time one
-                # goes missing gets its own single repair attempt.
-                self._hybrid_recycled = False
-            if not self._deps.vpn_on() and capture_up is not True:
-                # "VPN off and no capture" is only idle if sing-box is *also*
-                # down. With it up this is the black-hole hybrid: its
-                # transparent UDP sockets stay bound to the LAN resolver
-                # address from earlier tproxy sessions, so with the capture
-                # gone they swallow client DNS that dnsmasq would have
-                # answered. Our own shutdown creates exactly this pairing
-                # (capture removed, procd-supervised sing-box left running),
-                # and returning 0 here is what let it persist for hours with
-                # the dashboard green.
-                #
-                # Restart, not just ensure_capture: re-asserting the capture
-                # over those sockets was measured on a real kernel and does not
-                # clear them (see the table in dataplane.apply). Only recycling
-                # the process does.
-                #
-                # Three guards, because this branch `return 0`s — which resets
-                # the caller's failure counter, so it gets neither backoff nor
-                # the give-up path, and an unconditional restart here is an
-                # unbounded 30 s loop:
-                #   * `capture_up is False`, never None. None means the ruleset
-                #     read failed (xtables lock held past `-w 5`), and a
-                #     transient read error must not recycle the data plane.
-                #   * `_hybrid_recycled` — one attempt per episode.
-                #   * `failures == 0` — stay out of the way of the give-up path
-                #     below, which deliberately un-captures a sing-box that is
-                #     not coming back; re-installing would re-arm what it just
-                #     disarmed.
-                may_repair = capture_up is False and not self._hybrid_recycled and failures == 0
-                # `process_alive`, not `is_running`: the latter also requires a
-                # healthy Clash API, and a sing-box wedged badly enough to sit on
-                # the LAN resolver port and answer nothing is exactly the one
-                # whose API stops responding. Using it here skipped the branch in
-                # the worst case it exists for.
-                if may_repair and await self._deps.process_alive():
-                    self._hybrid_recycled = True
-                    logger.warning(
-                        "sing-box is running with no LAN capture; restarting it "
-                        "to clear the stale sockets that black-hole LAN DNS"
-                    )
-                    ok, msg = await self._deps.restart()
-                    if not ok:
-                        logger.error("restart to clear the LAN DNS black-hole failed: %s", msg)
-                    elif not await self._deps.ensure_capture():
-                        logger.error("LAN capture could not be restored after the restart")
-                        ok = False
-                    if not ok and not self._capture_lost:
-                        # Surface it. Without this the only trace is a log line
-                        # on a router nobody is tailing, which is how the
-                        # original outage stayed invisible for hours.
-                        self._capture_lost = await self._deps.report_capture_lost(tick_started)
-                self._down_streak = 0  # nothing to watch; reset so it can't carry across on/off
                 return 0
             if await self._deps.is_running():
                 # Process up AND Clash API responding — but that's not the same
@@ -315,27 +249,15 @@ class Watchdog:
                 self._down_streak = 0
                 await self._clear_fault("singbox_down")
                 if not self._deps.vpn_on():
-                    # A procd respawn arms INPUT protection even with VPN off.
-                    # A live listener alone does not prove its cached selector
-                    # is direct, or release that protection. The deps confirm
-                    # fresh intent and clear guards only after capture is ready.
-                    # There is still no active-node exit probe in the off state.
-                    if await self._deps.resync_selector() is None:
-                        logger.error("VPN-off selector could not be confirmed; protection retained")
-                        return failures
-                    if not await self._deps.ensure_capture():
-                        logger.error("VPN-off capture readiness could not be restored")
-                    return 0
+                    return failures
                 # Re-assert the LAN capture. It is netfilter state, and unlike
                 # the old policy-routing capture it does not survive everything:
                 # on fw3, `/etc/init.d/firewall restart` rebuilds the whole
                 # mangle table and takes our chain with it. (A plain `reload` —
                 # the WAN-flap / DHCP-renew / Save&Apply path — leaves us alone,
                 # and so does a restart on fw4, which rebuilds only `table inet
-                # fw4`. Both measured.) That failure
-                # is fail-*open*: traffic quietly goes direct with nothing
-                # black-holed, so nobody complains and the VPN just stops
-                # protecting anyone. Asserting here is what heals it.
+                # fw4`. Both measured.) The independent guard holds
+                # forwarding while the watchdog rebuilds the capture.
                 # Where the traffic goes, not just whether it is diverted.
                 # Every other check here asks if packets reach sing-box; none
                 # asked what sing-box then does with them, so a selector left on
@@ -418,24 +340,6 @@ class Watchdog:
                 self._fault_up["singbox_down"] = await self._deps.report_fault(
                     tick_started, "singbox_down"
                 )
-            if not self._deps.vpn_on() and failures + 1 >= _GIVE_UP_AFTER:
-                # Give up and un-capture. sing-box is not coming back, and with
-                # the VPN off the capture is holding the LAN hostage: TPROXY
-                # with no listener black-holes every TCP connection (and the
-                # DNS divert means dnsmasq never sees a query either), so the
-                # LAN is fully dark. Worse, the toggle a user would reach for
-                # is the one they already flipped — recovery would need SSH.
-                #
-                # Deliberately only when the VPN is off. With it on, dark is
-                # the *intended* failure: dropping beats leaking real traffic
-                # to the ISP. With it off the user asked for a plain router, so
-                # falling back to one is what they wanted anyway.
-                logger.error(
-                    "sing-box has not recovered after %d attempts and the VPN is off; "
-                    "removing the LAN capture so traffic flows unproxied",
-                    failures + 1,
-                )
-                await self._deps.remove_capture()
             logger.error("sing-box was down; restart FAILED: %s", msg)
             return failures + 1
         except Exception:

@@ -1,10 +1,10 @@
 # <img src="./web/public/kitewrt.svg" width="32" height="32" alt=""> KiteWrt
 
-A self-hosted web UI on an **OpenWrt** router that turns a VLESS subscription into a transparent VPN for every device on the LAN. Pick a country, flip a switch, all your phones / laptops / TVs go through the chosen exit point — no per-device clients.
+A self-hosted web UI on an **OpenWrt** router that turns a VLESS subscription into a transparent VPN for every device on the LAN. Select a server and turn on LAN capture to route traffic from your phones, laptops and TVs according to your rules.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="./docs/images/dashboard-protected-light.png">
-  <img alt="KiteWrt dashboard: the headline reads CAPTURED — “Everything leaving this LAN goes through the tunnel” — above a LAN → capture → tunnel → exit chain, WAN throughput, router CPU and memory, reachability probes, top flows and LAN devices" src="./docs/images/dashboard-protected-dark.png">
+  <img alt="KiteWrt dashboard: LAN capture status, selected server, observed IP, router metrics, reachability probes and active flows" src="./docs/images/dashboard-protected-dark.png">
 </picture>
 
 The UI follows your system's light/dark setting (there's a manual toggle in the header) — the shot above is in whichever one you're reading this in. That headline is not derived from the VPN switch: it reports what the watchdog last *observed* about the LAN capture, because "the VPN is on" and "your traffic is actually going through it" are different facts, and every silent failure this project has hunted lives in the gap between them. [What the UI does, and what it is claiming →](./docs/using-the-ui.md)
@@ -80,7 +80,7 @@ Open **`http://192.168.8.1:8088/`** in any browser on the LAN — your router's 
 
 Steps 1 and 3 happen on the **Subscriptions** tab — one card per subscription, with server tiles sorted by measured latency. With two or more subscriptions, open **Reorder subscriptions** to move cards up or down. KiteWrt saves the order on the router.
 
-![The Subscriptions tab: a subscription card listing eight server tiles by country with their latencies, the active one outlined, and Fastest / Test / Refresh / Rename / Delete actions](./docs/images/subscriptions-dark.png)
+![The Subscriptions tab: a subscription card listing server tiles by country with their measured delays, the selected one outlined, and Fastest / Test / Refresh / Rename / Delete actions](./docs/images/subscriptions-dark.png)
 
 If the install or the first apply doesn't go cleanly, [docs/troubleshooting.md](./docs/troubleshooting.md) has the failures in the order you're likely to meet them — including the one where the LAN goes dark, which is the fail-closed design working rather than breaking.
 
@@ -126,15 +126,13 @@ It also scrubs the generated sing-box config down to a credential-free one, remo
 - [docs/development.md](./docs/development.md) — tests, the web build, CI, project layout
 - [examples/rules-example.json](./examples/rules-example.json) — annotated routing-rules example
 
-## Fully stop the tunnel when switching VPN off
+## Switching the VPN off
 
-Create `/etc/kitewrt/full-stop-on-off` and reapply the current VPN setting.
-In this mode, Off stops the managed sing-box service and removes KiteWrt's
-LAN interception. Clients can use the router's ordinary DNS and WAN, including
-to connect with their own VPN. Server delay tests require On. FakeIP answers have
-TTL 0 and are valid for the current DNS transaction. Previously cached answers
-keep their original lifetime, and applications may need to reconnect.
-Remove the marker and reapply to restore the default selector-based behavior.
+Off stops the managed sing-box process and removes LAN interception. Devices
+then use normal router DNS and forwarding, including when starting their own VPN.
+Delay tests require On. In On mode, FakeIP answers have TTL 0. For a known
+dedicated VPN endpoint, LAN DNS instead returns the real IPv4 address that
+KiteWrt bypasses. Shared CDN nodes are excluded from this exception.
 
 ## License
 

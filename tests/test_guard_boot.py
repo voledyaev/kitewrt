@@ -27,7 +27,7 @@ def test_emergency_vpn_off_clears_retained_boot_drop(tmp_path):
     rig = Rig(tmp_path, vpn_on=True, recover_ok=False)
     try:
         out = _cgi(rig, REQUEST_METHOD="POST", HTTP_ORIGIN="http://192.168.8.1:8088")
-        assert "internet works without it" in out.stdout
+        assert "LAN cleanup completed" in out.stdout
         calls = rig.log.read_text()
         assert "-D FORWARD -m comment --comment kitewrt-boot-killswitch -j DROP" in calls
         assert "singbox stop" in calls
@@ -81,7 +81,7 @@ def test_emergency_off_write_failure_retains_protection(tmp_path):
     try:
         out = _cgi(rig, REQUEST_METHOD="POST", HTTP_ORIGIN="http://192.168.8.1:8088")
         assert "500 Internal Server Error" in out.stdout
-        assert "remains protected" in out.stdout
+        assert "Could not save VPN off" in out.stdout
         assert "singbox stop" not in rig.log.read_text()
         assert '"vpn_on": true' in rig.state.read_text()
         assert not rig.state.with_suffix(".json.guard").exists()

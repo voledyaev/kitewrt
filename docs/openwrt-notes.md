@@ -254,10 +254,9 @@ and the capture lives in `table ip mangle`, so the chain, the PREROUTING jump an
 the `ip rule` all survived a restart. The failure below is therefore an fw3
 problem in practice.
 
-That failure is fail-**open**: traffic quietly goes direct, nothing is
-black-holed, so nobody notices. The watchdog re-asserts the capture on every
-healthy tick specifically to heal it, and now surfaces a failure to do so in
-the UI rather than only the log.
+The independent On-mode nftables guard remains in place while the watchdog
+rebuilds the missing capture. Forwarding to explicitly bypassed destinations
+remains possible; other IPv4 egress through the forwarding hook is blocked.
 
 **A dead listener is fail-closed**, which is the other half. TPROXY with no
 socket behind it does not fall through — it black-holes TCP while ICMP keeps
@@ -268,13 +267,21 @@ capture cleanup runs at daemon startup: a SIGKILL'd daemon otherwise leaves
 the LAN dark behind a chain pointing at nothing. With VPN on, a boot guard
 is installed before this cleanup.
 
-**IPv4-only.** `divert.py` speaks `iptables`, not `ip6tables`, so the installer
-drops forwarded LAN→WAN IPv6 at the firewall and REJECTs LAN IPv6 DNS (see
-Security notes) rather than let either leak around the tunnel.
+**IPv4-only interception.** In On mode, a separate nftables table also
+blocks external IPv6 forwarding and IPv6 DNS to the router. Explicit Off
+releases this policy along with the capture and managed listener.
 
-On/off and country selection are **live Clash API switches** of the selector
-outbound (`direct` ↔ a server) — no process restart, no netfilter churn.
-sing-box only restarts on a *structural* change (servers/rules/DNS). The
+**Guard coverage.** The independent table survives ordinary fw3/fw4 reloads
+and restarts. A router-wide `fw4 flush` explicitly deletes third-party tables
+too. Vendor fast paths may also carry an already accelerated connection from
+before On until its binding expires. KiteWrt preserves existing acceleration
+settings and does not flush conntrack. The isolated Linux packet check in
+`scripts/check_egress_guard.sh` exercises both iptables backends, fw4 table
+replacement, client DNS, explicit endpoint bypass and IPv4/IPv6 after Off.
+Hardware flow offload requires a separate target-device test.
+
+A node switch can use the live Clash selector. Off stops the process; On
+starts it again with the current settings. The
 route-independent boot kill-switch (`FORWARD` DROP, comment
 `kitewrt-boot-killswitch`) covers startup until a fresh successful apply,
 the intended selector and capture are confirmed. Router-origin NTP/DNS and
@@ -287,8 +294,7 @@ captured and local-proxy traffic until fresh selector/capture readiness, includi
 a cached-direct restore. The launcher uses managed Python where available and
 firmware Python >=3.11 otherwise. Readiness cleanup shares a file lock with the
 launcher. kitewrt's watchdog additionally catches a *wedged* sing-box (process up
-but Clash API dead) and restarts it; its VPN-off path also clears retained launch
-protection after confirming direct. Daemon shutdown with VPN on arms the FORWARD
+but Clash API dead) and restarts it. Explicit Off stops the process and releases retained protection. Daemon shutdown with VPN on arms the FORWARD
 guard before capture teardown.
 
 ## DNS
@@ -387,10 +393,10 @@ its own (Brutal) congestion control over QUIC and doesn't depend on this.
    dereferences as root.
 3. The OpenWrt `lan` zone has `input ACCEPT`, so the UI on :8088 is reachable
    from the LAN without an extra firewall rule.
-4. **IPv6 is blocked, not tunnelled.** The data plane is IPv4-only, so the
-   installer adds a fail-closed fw3 rule dropping forwarded LAN→WAN IPv6 — LAN
-   clients fall back to (tunnelled) IPv4 rather than leaking their real IPv6
-   address around the tunnel.
+4. **IPv6 policy follows VPN intent.** Capture uses IPv4. While VPN is on,
+   the separate `inet kitewrt_guard` table blocks forwarded public IPv6 and
+   rejects IPv6 DNS queries to the router. Explicit VPN off removes the table,
+   restoring the firmware's IPv6 routing and DNS policy.
 5. **SSRF guard on fetched URLs.** Subscription / rules / rule-set URLs are
    refused if they point at a non-public address — both IP-literals and
    hostnames that resolve to loopback / link-local (cloud metadata) / reserved.

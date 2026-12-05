@@ -12,6 +12,7 @@ trigger an outbound request.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import time
 
 import httpx
@@ -20,8 +21,7 @@ from pydantic import BaseModel
 
 from kitewrt.deps import FetcherDep, StateDep
 from kitewrt.http import request_bytes
-from kitewrt.proxied import ProxiedFetcher
-from kitewrt.state import Data
+from kitewrt.observation import egress_key, observation_client
 
 router = APIRouter(prefix="/api", tags=["meta"])
 
@@ -65,26 +65,10 @@ async def exit_ip(request: Request, state: StateDep, fetcher: FetcherDep) -> Exi
         return await _lookup(request, state, fetcher)
 
 
-def _egress_key(snap: Data, revision: int) -> tuple[object, ...]:
-    """Invalidate observations when intent changes or an apply completes.
-
-    An IP fetched before a selector switch must not describe the new node.
-    last_apply also covers a structural reload that keeps the same selection.
-    """
-    ref = getattr(snap, "active_server", None)
-    applied = getattr(snap, "last_apply", None)
-    return (
-        revision,
-        snap.vpn_on,
-        (ref.subscription_id, ref.server_id) if ref is not None else None,
-        (applied.at, applied.ok, applied.msg) if applied is not None else None,
-    )
-
-
 async def _lookup(request: Request, state: StateDep, fetcher: FetcherDep) -> ExitIpResp:
     snap = state.snapshot()
     vpn_on = snap.vpn_on
-    key = _egress_key(snap, getattr(state, "egress_revision", 0))
+    key = egress_key(snap, getattr(state, "egress_revision", 0))
     if getattr(snap, "applying", False):
         # The selector/proxy may still be on the old route or not listening.
         # In particular ProxiedFetcher can fall back direct during startup;
@@ -98,23 +82,23 @@ async def _lookup(request: Request, state: StateDep, fetcher: FetcherDep) -> Exi
         return cache["data"].model_copy(update={"vpn_on": vpn_on})
 
     try:
-        raw = await request_bytes(
-            fetcher,
-            "GET",
-            TRACE_URL,
-            max_bytes=_MAX_TRACE_BYTES,
-            timeout_s=8.0,
-            **({"allow_direct": False} if vpn_on and isinstance(fetcher, ProxiedFetcher) else {}),
-        )
+        async with observation_client(fetcher, vpn_on) as client:
+            raw = await request_bytes(
+                client, "GET", TRACE_URL, max_bytes=_MAX_TRACE_BYTES, timeout_s=8.0
+            )
         kv = parse_trace(raw.decode("utf-8", errors="replace"))
-        data = ExitIpResp(available=True, ip=kv.get("ip", ""), country=kv.get("loc", ""))
-    except (httpx.HTTPError, httpx.InvalidURL, OSError):
+        data = ExitIpResp(
+            available=True,
+            ip=str(ipaddress.ip_address(kv.get("ip", ""))),
+            country=kv.get("loc", ""),
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
         data = ExitIpResp(available=False)
 
     latest = state.snapshot()
     if (
         getattr(latest, "applying", False)
-        or _egress_key(latest, getattr(state, "egress_revision", 0)) != key
+        or egress_key(latest, getattr(state, "egress_revision", 0)) != key
     ):
         # State can change while the HTTP request is in flight. Discard the
         # old observation instead of publishing/caching it for the new state.
