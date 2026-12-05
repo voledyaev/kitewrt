@@ -69,42 +69,57 @@ on fw4: the first apply after an install has been measured taking ~80 s to
 it, and the dashboard is telling the truth while it waits. See
 [the fw4 notes](./openwrt-notes.md#facts-that-differ-per-openwrt-version).
 
-**The LAN went dark — no DNS, no browsing.** That's the fail-closed design
-showing: with the VPN on, TPROXY with nothing listening drops traffic rather
-than leaking it to the ISP. **Turn the VPN off in the UI** — that always gives
-plain internet, even with sing-box down. Before (or instead of) anything else,
-keep the evidence: the newest file in `/etc/kitewrt/data/diag/` was written
-when it happened, and `/etc/kitewrt/data/logs/kitewrt.log` survives reboots.
+**The LAN went dark — no DNS, no browsing.** With VPN on, a failed tunnel
+can leave the LAN without internet because KiteWrt keeps traffic captured.
+To use the ordinary WAN connection, select **VPN Off** in the dashboard.
+For diagnosis, keep the latest snapshot in `/etc/kitewrt/data/diag/` and the
+daemon log in `/etc/kitewrt/data/logs/kitewrt.log`.
 
-If the UI itself is gone, the daemon is dead. After about three minutes the
-guard restarts it; if that does not work, with the VPN off it releases the LAN,
-and with the VPN on it shows a "kitewrt is down" page on the same address
-(`http://<router>:8088/`) with a button to turn the VPN off. To act now, bring
-the daemon back (`/etc/init.d/kitewrt restart`), or unhook the capture by hand:
-
-```sh
-ssh root@192.168.8.1 'iptables -w 5 -t mangle -D PREROUTING -j kitewrt_tproxy'
-```
+If the dashboard is unavailable, open `http://<router-lan-ip>:8088/` from
+the LAN. When the guard shows its emergency page, use its **VPN Off** button.
+If neither page responds and SSH is available, run `/etc/init.d/kitewrt restart`
+on the router, reopen the dashboard and select **VPN Off**. Check that a LAN
+device can load a page with its own VPN disconnected.
 
 **One device ignores the VPN.** An on-device VPN client (Shadowrocket,
 WireGuard) wraps its traffic before the router sees it. Turn it off to test.
+
+**Shadowrocket works on mobile data, but one profile fails on home Wi-Fi.**
+Stay on the same Wi-Fi, select the same server and open the same site with
+Shadowrocket's default profile and then the affected profile. If only the
+custom profile fails, check **Private IP Answer** in that profile. On a
+trusted LAN using KiteWrt DNS, try `private-ip-answer = true` in `[General]`,
+reconnect Shadowrocket and retry the site. Keep the DNS server and routing
+rules the same during this comparison.
+
+KiteWrt can return synthetic addresses in `198.18.0.0/15` and map them back
+to domain names when handling connections. Switching the router VPN off can
+leave that mapping active so clients with cached addresses can still connect.
+A DNS reply in that range is therefore expected with this setup.
 
 **Pinging a site fails with the VPN on.** Expected. TPROXY has no target for
 ICMP, so the capture chain drops everything that is neither TCP nor UDP rather
 than let it out in the clear. A bypassed address still pings.
 
-**After a firmware upgrade the UI is gone for a minute or two.** Expected: a
-sysupgrade wipes the overlay, so `/usr/lib/kitewrt`, python3 and sing-box go
-with it, while `/etc/kitewrt` is kept by `/lib/upgrade/keep.d/kitewrt`. The
-router then **reinstalls kitewrt by itself**: a kept boot hook
-(`/etc/uci-defaults/99-kitewrt-restore`) waits for the internet, installs
-python3 from the firmware's feed and runs the same installer from
-`/etc/kitewrt/restore/kit.tgz` in `--local` mode — measured at ~70 s on the
-Flint 2. Progress is in `/etc/kitewrt/data/logs/restore.log`. If it cannot
-(GitHub/PyPI unreachable), it retries for about two hours; re-running the
-installer from a computer always works too. Your subscriptions are intact either
-way — and Settings → backup gives you a copy for the cases a firmware upgrade is
-not: a reset or a new router.
+**Restoring after a firmware upgrade.** A sysupgrade that keeps settings
+preserves `/etc/kitewrt` and its boot hook. Each successful install snapshots
+the running installation's code, dependencies, sing-box, service scripts and
+managed interpreter (where installed). The boot hook verifies the archive
+against the digest in `/etc/kitewrt/restore/current` before extracting it.
+It uses the firmware feed for missing tools and kernel modules. Older source-only
+kits still require the release download sites. Progress and retry messages go
+to `/etc/kitewrt/data/logs/restore.log`.
+
+After deploying individual files, refresh the snapshot using your SSH key:
+
+```sh
+uv run --extra installer kitewrt --refresh-recovery root@192.168.8.1
+```
+
+This updates the recovery files without switching VPN or restarting services.
+Allow flash space for the staged archive as well as the current one. Firmware
+settings backups now include this device-specific runtime; the Settings export
+remains the small configuration backup for migration to another router.
 
 ## Looking at it from outside
 

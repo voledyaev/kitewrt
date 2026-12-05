@@ -257,30 +257,12 @@ export function VpnSwitch({
     if (next !== on) onChange(next);
   };
 
-  if (applying) {
-    return (
-      <div className="w-full shrink-0 sm:w-[8.5rem]">
-        <div className="lbl mb-1.5 txt-faint sm:text-right">vpn</div>
-        <div
-          className="flex h-11 items-center justify-center overflow-hidden rounded-field border border-base-300"
-          role="status"
-          aria-live="polite"
-          style={{
-            backgroundImage:
-              "repeating-linear-gradient(-45deg, color-mix(in oklab, currentColor 7%, transparent) 0 8px, transparent 8px 16px)",
-          }}
-        >
-          <span className="lbl text-base-content/70">applying…</span>
-        </div>
-      </div>
-    );
-  }
   return (
     // Full width on a phone: a 44px-tall control spanning the card is the
     // easiest thing on this page to hit one-handed.
     <div className="w-full shrink-0 sm:w-[8.5rem]">
       <div id="kw-vpn-label" className="lbl mb-1.5 txt-faint sm:text-right">
-        vpn — requested
+        {applying ? "VPN · applying…" : "VPN · requested"}
       </div>
       <div
         role="radiogroup"
@@ -388,9 +370,7 @@ export function GapRecord({ at }: { at: ReactNode }) {
         <span className="tnum lbl txt-faint">{at}</span>
       </div>
       <p className="mt-1.5 text-body leading-relaxed text-base-content/70">
-        The LAN capture was lost and put back. For as long as it was gone this
-        network forwarded plaintext TCP and sent DNS queries to your ISP&apos;s
-        resolver. The capture is back, but that traffic is already out.
+        KiteWrt restored the missing LAN capture rules.
       </p>
     </div>
   );
@@ -401,7 +381,7 @@ export function GapRecord({ at }: { at: ReactNode }) {
 export function KeyRow({ k, children }: { k: string; children: ReactNode }) {
   return (
     <div className="flex items-baseline gap-3 py-[3px]">
-      <span className="lbl w-[4.5rem] shrink-0 txt-faint">{k}</span>
+      <span className="lbl w-[7.5rem] shrink-0 txt-faint">{k}</span>
       <span className="min-w-0 flex-1 text-body text-base-content/80">
         {children}
       </span>

@@ -29,7 +29,6 @@ from typing import Any, Protocol
 
 from kitewrt import diag, divert, killswitch, rulesets
 from kitewrt.endpoints import server_addresses
-from kitewrt.off_mode import full_stop_on_off
 from kitewrt.rules import parse_singbox_rules
 from kitewrt.rulesets import ensure_present
 from kitewrt.singbox.clash import ClashClient, ClashError
@@ -142,7 +141,9 @@ async def _release_ready_guards_locked(
     for _ in range(3):
         snap = state.snapshot()
         revision = state.egress_revision
-        target = active_tag(snap) if snap.vpn_on else "direct"
+        if not snap.vpn_on:
+            return False, "VPN switched off during readiness"
+        target = active_tag(snap)
         try:
             selected = await clash.current(selector)
         except Exception:
@@ -191,17 +192,12 @@ class SingBoxDataPlane:
         reselect_max_seconds: float = 30.0,
         ruleset_dir: str | Path | None = None,
         diag_dir: str | Path | None = None,
-        unusable_checks: int = 3,
-        unusable_delay: float = 2.0,
         state: State | None = None,
     ):
         self._state = state
         self._operation_mutex: asyncio.Lock | None = None
         self._service = service
         self._diag_dir = diag_dir
-        # See _still_unusable. Tests pass a 0 delay.
-        self._unusable_checks = unusable_checks
-        self._unusable_delay = unusable_delay
         self._clash = clash
         self._config_path = config_path
         # Where remote rule-sets are kept locally (kitewrt.rulesets). None keeps
@@ -246,21 +242,14 @@ class SingBoxDataPlane:
     async def apply(self, snap: Data) -> tuple[bool, str]:
         async with self._operation_lock():
             snap = self._current_snapshot(snap)
-            if snap.vpn_on and getattr(self._service, "_capture_enabled", False):
-                # Validation can fail before a restart ever arms its guard.
-                # Protect an existing direct selector (or absent capture) first.
-                async with self._service.op_lock():
-                    if not await killswitch.prepare_reload(divert.TPROXY_MARK):
-                        return False, "could not protect VPN-on configuration apply"
-                    if (
-                        await self._service.capture_state() is not True
-                        and not await killswitch.prepare_boot()
-                    ):
-                        return False, "could not protect missing LAN capture during apply"
+            if snap.vpn_on:
+                ok, message = await self._service.prepare_on()
+                if not ok:
+                    return False, message
             return await self._apply_locked(self._current_snapshot(snap))
 
     async def _apply_locked(self, snap: Data) -> tuple[bool, str]:
-        if not snap.vpn_on and full_stop_on_off():
+        if not snap.vpn_on:
             return await self._service.stop(
                 may_release=lambda: not self._current_snapshot(snap).vpn_on
             )
@@ -275,130 +264,6 @@ class SingBoxDataPlane:
         cfg = self._build(snap)
         key = _structural_key(cfg)
         target = selector_default(snap)
-
-        if not snap.vpn_on:
-            # Off-state: keep the capture, just point the selector at `direct`.
-            #
-            # Tearing it down looks safer and isn't. sing-box hands out fake IPs
-            # (198.18.0.0/15) with a 600 s TTL, and only sing-box can map them
-            # back to a domain. Drop the capture and every client that resolved
-            # anything in the last ten minutes has a cached address that now
-            # routes nowhere — a guaranteed outage on every toggle-off, plus
-            # those addresses leaking to the ISP. Keeping the capture means
-            # "off" egresses direct through sing-box, which is what it meant
-            # under the tun too.
-            #
-            # The risk this leaves — a crash-looping sing-box black-holing the
-            # LAN with nobody watching — is handled by the watchdog, which
-            # supervises whenever the capture is installed, not only when the
-            # VPN is on.
-            #
-            # Except when sing-box is not there to keep. Then the capture is
-            # not preserving anything — the fake IPs it would map back died
-            # with the process — and a capture with no listener behind it
-            # black-holes the whole LAN. "VPN off" must always mean "plain
-            # internet": it is the one control a user has when the tunnel is
-            # broken. Measured: with the active node dead and the rule-set cache
-            # gone, sing-box crash-looped and this branch returned ok over a
-            # fully dark LAN, which the watchdog only undid minutes later.
-            if not await self._service.is_running():
-                if await self._service.capture_state() is False:
-                    # Nothing running, nothing captured: already a plain
-                    # router (the state a previous fallback leaves). Quiet.
-                    if self._state is not None and getattr(
-                        self._service, "_capture_enabled", False
-                    ):
-                        return await self._service.stop(
-                            may_release=lambda: not self._state.snapshot().vpn_on
-                        )
-                    return True, ""
-                if await self._still_unusable():
-                    return await self._fall_back_direct("sing-box is not running")
-
-            # "Keep the capture" above is the intent, but nothing re-established
-            # it: our own shutdown removes it (a live capture with no supervised
-            # listener is worse than none) while sing-box, supervised by procd,
-            # keeps running. Every daemon restart with the VPN off therefore
-            # left the pair half-formed, and neither this branch nor the
-            # watchdog put it back.
-            #
-            # That half-state is not "degraded", it is broken. sing-box's
-            # transparent UDP sockets stay bound to the LAN resolver address
-            # from earlier tproxy sessions; with the capture gone they receive
-            # client DNS directly and answer nothing, so dnsmasq -- bound to the
-            # same address -- never sees the query. Observed on the live router:
-            # ~55 sockets on 192.168.8.1:53, every receive queue full, the whole
-            # LAN unable to resolve while the dashboard stayed green.
-            #
-            # Re-asserting the capture does NOT clear it. Measured on a 5.4
-            # kernel with a socket wedged onto the LAN resolver address:
-            #
-            #   wedge, no capture ............. client DNS times out
-            #   wedge + capture re-asserted ... still times out
-            #   wedge closed, capture up ...... resolves
-            #
-            # TPROXY sits in mangle/PREROUTING and looks like it should win, and
-            # it does not. Only recycling the process closes those sockets --
-            # hence restart() rather than ensure_capture() alone.
-            #
-            # The config on disk must follow the structure even with the VPN
-            # off. Off-applies used to skip this entirely, so a rules change
-            # (a rule-set dropped, a set's kind learned) never reached
-            # config.json: an hour later the rule-set pump pruned a file the
-            # stale config still named, and the next sing-box restart — the
-            # watchdog's, a recycle, a reboot — was FATAL (red-team finding).
-            if self._disk_key() != key:
-                ok, msg = await self._reload(cfg, key, target)
-                if not ok:
-                    return await self._fall_back_direct(f"reload failed: {msg}")
-                if not await self._service.ensure_capture():
-                    return await self._fall_back_direct("LAN capture could not be installed")
-                return await self._finish_off_ready()
-
-            # Only a *definite* False recycles. `capture_state()` returns None
-            # when it could not read the ruleset at all, which happens whenever
-            # another writer holds the xtables lock past our `-w 5` — someone
-            # else's fw3 reload would otherwise cost a sing-box restart.
-            if await self._service.capture_state() is False:
-                logger.warning(
-                    "sing-box is running with no LAN capture; restarting it to "
-                    "clear the stale transparent sockets that black-hole LAN DNS"
-                )
-
-                # `after=`, like every other restart site in this file. sing-box's
-                # init script returns as soon as procd has forked it, well before
-                # the Clash API accepts connections (measured at 0.2 s on an idle
-                # x86 VM with one outbound, and this router has 23 plus rule-sets).
-                # A bare select here raced that and always lost, which aborted the
-                # apply *before* it could install the capture -- the repair never
-                # ran, and toggling the VPN off left the selector on the proxy
-                # server with the LAN still tunnelled.
-                async def _reselect_direct() -> None:
-                    await self._select_latest_after_reload(cfg, target)
-
-                ok, msg = await self._service.restart(after=_reselect_direct)
-                if not ok:
-                    return await self._fall_back_direct(
-                        f"restart to clear the LAN DNS black-hole failed: {msg}"
-                    )
-            else:
-                try:
-                    await self._clash.select(self._selector, "direct")
-                except ClashError as exc:
-                    # A process whose control plane does not answer is the
-                    # crash-loop case (procd's pidfile can name a process that
-                    # is about to FATAL) or a wedge — or just mid-restart, so
-                    # look again before giving it up.
-                    if await self._still_unusable():
-                        return await self._fall_back_direct(f"clash select direct: {exc}")
-                    try:
-                        await self._clash.select(self._selector, "direct")
-                    except ClashError as exc2:
-                        return await self._fall_back_direct(f"clash select direct: {exc2}")
-
-            if not await self._service.ensure_capture():
-                return await self._fall_back_direct("LAN capture could not be installed")
-            return await self._finish_off_ready()
 
         # vpn-on. Either reload (structural change / not running) or switch live.
         running = await self._service.is_running()
@@ -458,12 +323,6 @@ class SingBoxDataPlane:
                 self._state, self._clash, self._selector, self._service.ensure_capture
             )
 
-    async def _finish_off_ready(self) -> tuple[bool, str]:
-        ok, msg = await self._finish_ready()
-        if ok:
-            return True, ""
-        return await self._fall_back_direct(f"off-state readiness failed: {msg}")
-
     def _build(self, snap: Data) -> dict[str, Any]:
         """The config for `snap`, with remote rule-sets made local — and their
         files guaranteed to exist, since a missing local file is as fatal at
@@ -477,67 +336,8 @@ class SingBoxDataPlane:
             ruleset_kinds=rulesets.kinds(snap.rule_sets, self._ruleset_dir),
         )
 
-    async def _still_unusable(self) -> bool:
-        """Is sing-box really down, or caught mid-restart?
-
-        A single failed reading used to be enough to stop it. But the watchdog
-        restarts sing-box on its own schedule, and an off-apply landing in that
-        window saw a pid with no Clash API yet — so it stopped a process that
-        was seconds from healthy, and stranded every fake IP a client held
-        (red-team finding). Wait out any in-flight operation, then require
-        three bad readings in a row."""
-        async with self._service.op_lock():
-            pass
-        for attempt in range(self._unusable_checks):
-            if await self._service.is_running() and await self._clash.healthy():
-                return False
-            if attempt + 1 < self._unusable_checks:
-                await asyncio.sleep(self._unusable_delay)
-        return True
-
-    async def _fall_back_direct(self, reason: str) -> tuple[bool, str]:
-        """VPN off and sing-box cannot carry the LAN: become a plain router.
-
-        `service.stop()` removes the capture *first*, then stops the process so
-        procd stops respawning it. Leaving it to respawn would bring back the
-        other half-state — a listener with no capture — whose stale transparent
-        sockets swallow LAN DNS (see the black-hole notes above). The next
-        vpn-on apply finds it not running and starts it again.
-
-        Reported as a failure (ok=False) under its own message, which the
-        dashboard titles "VPN off — running without sing-box": the user asked
-        for "off" and has internet, but the data plane is broken and turning
-        the VPN back on may fail. The snapshot is taken *after* the LAN is
-        released — it can take seconds, and the LAN was dark while it did.
-        """
-        if self._state is not None and self._state.snapshot().vpn_on:
-            return False, "VPN intent changed during off-state recovery; capture preserved"
-        logger.error("VPN off and sing-box unusable (%s); running the LAN direct", reason)
-        if self._state is not None:
-            stopped, stop_msg = await self._service.stop(
-                may_release=lambda: not self._state.snapshot().vpn_on
-            )
-            if not stopped:
-                return False, f"off-state recovery did not release traffic: {stop_msg}"
-        else:
-            await self._service.stop()
-        if self._diag_dir is not None:
-            await diag.snapshot(self._diag_dir, f"VPN off, running direct: {reason}")
-        return False, f"{FALLBACK_DIRECT_MSG} ({reason})"
-
     async def ensure_materialized(self, snap: Data) -> tuple[bool, str]:
-        """Guarantee sing-box is running with a config that contains every
-        outbound in `snap`, so all servers are delay-testable by tag — *without*
-        changing the on/off intent.
-
-        Auto-select needs this: a server's outbound is only dialable once it's in
-        the *running* config, but adding a subscription deliberately skips the
-        reload (so it doesn't disrupt the live connection), and when the VPN is
-        off sing-box may not be running at all. Reloads only when the running
-        structure is stale or sing-box is down — the common case (active sub
-        already materialized) is a no-op, so a plain "find fastest" stays a pure
-        live test with no restart blip. After a reload the selector is restored
-        to its intended default (direct when off, the active server when on)."""
+        """Materialize configured outbounds while On for per-node delay tests."""
         async with self._operation_lock():
             return await self._materialize_locked(self._current_snapshot(snap))
 
@@ -546,7 +346,7 @@ class SingBoxDataPlane:
         # The supplied route snapshot is not authoritative after that await.
         running = await self._service.is_running()
         snap = self._current_snapshot(snap)
-        if not snap.vpn_on and full_stop_on_off():
+        if not snap.vpn_on:
             return False, "Turn the VPN on to test servers"
         cfg = self._build(snap)
         key = _structural_key(cfg)
@@ -563,7 +363,7 @@ class SingBoxDataPlane:
         # Wait for them to register before returning to the caller.
         await self._await_outbounds_ready(cfg)
         if self._state is not None and not self._state.snapshot().vpn_on:
-            return await self._finish_off_ready()
+            return False, "Turn the VPN on to test servers"
         return await self._finish_ready()
 
     async def _await_outbounds_ready(self, cfg: dict[str, Any]) -> None:
@@ -602,7 +402,9 @@ class SingBoxDataPlane:
         if self._state is None:
             return fallback
         snap = self._state.snapshot()
-        target = active_tag(snap) if snap.vpn_on else "direct"
+        if not snap.vpn_on:
+            raise RuntimeError("VPN switched off during reload")
+        target = active_tag(snap)
         selector = next(
             (ob for ob in cfg.get("outbounds", []) if ob.get("tag") == self._selector), {}
         )
@@ -690,6 +492,8 @@ class SingBoxDataPlane:
         async with self._reload_lock():
             if self._state is not None:
                 current = self._state.snapshot()
+                if not current.vpn_on:
+                    return False, "VPN switched off before reload"
                 cfg = self._build(current)
                 key = _structural_key(cfg)
                 target = selector_default(current)
@@ -770,7 +574,7 @@ class SingBoxDataPlane:
             await self._select_latest_after_reload(cfg, target)
 
         ok, msg = await self._service.restart(after=_reselect)
-        if not ok:
+        if not ok and (self._state is None or self._state.snapshot().vpn_on):
             # A corrupt cache.db (unclean power-off mid-write) can wedge startup:
             # retry once without it. Quarantined, not deleted — the cache is what
             # lets sing-box start without downloading its rule-sets, so losing
@@ -791,27 +595,12 @@ class SingBoxDataPlane:
                 restored_cfg = json.loads(cfg_path.read_text())
             except (OSError, ValueError):
                 restored_cfg = {}
-            if (
-                rollback_target is None
-                and self._state is not None
-                and not self._state.snapshot().vpn_on
-            ):
-                # Explicit off arriving during the failed candidate authorizes
-                # direct, but only if that old config actually has the member.
-                outbounds = (
-                    restored_cfg.get("outbounds", []) if isinstance(restored_cfg, dict) else []
+            if self._state is not None and not self._state.snapshot().vpn_on:
+                self._last_key = None
+                stopped, detail = await self._service.stop(
+                    may_release=lambda: not self._state.snapshot().vpn_on
                 )
-                if not isinstance(outbounds, list):
-                    outbounds = []
-                if any(
-                    isinstance(ob, dict)
-                    and ob.get("type") == "selector"
-                    and ob.get("tag") == self._selector
-                    and isinstance(ob.get("outbounds"), list)
-                    and "direct" in ob["outbounds"]
-                    for ob in outbounds
-                ):
-                    rollback_target = "direct"
+                return False, "VPN switched off during reload" if stopped else detail
             if rollback_target is None:
                 stopped, stop_msg = await self._service.stop_protected()
                 self._last_key = None
@@ -841,13 +630,13 @@ _REACHABLE_TIMEOUT_MS = 4000
 # The exact banner the watchdog raises for a lost capture. A constant because
 # the clear path matches on it: anything else in `last_error` is a real apply
 # error and must not be wiped.
-_CAPTURE_LOST_MSG = "LAN capture was lost and could not be restored (traffic is NOT being proxied)"
+_CAPTURE_LOST_MSG = "LAN capture is missing and could not be restored"
 
 # The self-healed case, which is a *different* event and deserves its own
 # wording. Reusing the message above said "could not be restored" about a
 # capture that had just been restored, and cost two durable writes (the raise
 # and the immediate clear) for one gap.
-_CAPTURE_GAP_MSG = "LAN capture was lost and restored — traffic was briefly unproxied"
+_CAPTURE_GAP_MSG = "LAN capture was lost and restored"
 
 
 # Data-plane faults the watchdog raises on its own, outside any apply. Before
@@ -855,13 +644,9 @@ _CAPTURE_GAP_MSG = "LAN capture was lost and restored — traffic was briefly un
 # `last_error`: after the outage that motivated them, `state.json` read
 # `last_apply.ok: true` with an empty error over a LAN that had been dark.
 # Matched verbatim by web/src/health.ts (pinned by a test, like the two above).
-_SINGBOX_DOWN_MSG = (
-    "sing-box is down and could not be restarted — the LAN has no internet "
-    "while the VPN is on (turning the VPN off restores direct internet)"
-)
+_SINGBOX_DOWN_MSG = "KiteWrt could not restart sing-box. Turn VPN off to release the LAN."
 _NODE_UNREACHABLE_MSG = (
-    "The active server is unreachable — sing-box is up but traffic is not "
-    "leaving; pick another server"
+    "The selected server failed its reachability probe. Try again or select another server."
 )
 # What a VPN-off apply reports when it had to run the LAN without sing-box.
 # Prefix-matched by web/src/health.ts (the reason follows in parentheses).
@@ -952,14 +737,14 @@ class SingBoxWatchdogDeps:
 
     async def ensure_capture(self) -> bool:
         """Observe selector, restore capture and release guards as one operation."""
-        if getattr(self._service, "_capture_enabled", False):
+        if self._service.capture_enabled:
             async with self._service.op_lock():
                 return await self._ensure_capture_locked()
         return await self._ensure_capture_locked()
 
     async def _ensure_capture_locked(self) -> bool:
         snap = self._state.snapshot()
-        if not snap.vpn_on and full_stop_on_off():
+        if not snap.vpn_on:
             return False
         if snap.vpn_on:
             revision = getattr(self._state, "egress_revision", 0)
@@ -976,24 +761,21 @@ class SingBoxWatchdogDeps:
                 or not self._state.snapshot().vpn_on
             ):
                 return False
-        if not getattr(self._service, "_capture_enabled", False):
+        if not self._service.capture_enabled:
             return await self._service.ensure_capture()
         ready, _message = await _release_ready_guards(
             self._state, self._clash, self._selector, self._service.ensure_capture
         )
         return ready
 
-    async def remove_capture(self) -> None:
-        """Un-capture the LAN. The watchdog's last resort when sing-box is gone
-        for good and the VPN is off — see its give-up path.
+    def off_cleanup_pending(self) -> bool:
+        return self._service.off_cleanup_pending
 
-        Stops sing-box too (capture first, then the process). Removing only the
-        capture left procd respawning a crash-looping sing-box, and the first
-        respawn that did come up sat on the LAN resolver address with no
-        capture — the DNS black-hole half-state."""
+    async def remove_capture(self) -> None:
+        """Finish a partial Off, including residual protection after the process stopped."""
         if self._state.snapshot().vpn_on:
             return
-        if getattr(self._service, "_capture_enabled", False):
+        if self._service.capture_enabled:
             ok, msg = await self._service.stop(
                 may_release=lambda: not self._state.snapshot().vpn_on
             )
@@ -1259,9 +1041,9 @@ class SingBoxWatchdogDeps:
             now,
             target,
         )
-        if getattr(
-            self._service, "_capture_enabled", False
-        ) and not await killswitch.prepare_reload(divert.TPROXY_MARK):
+        if self._service.capture_enabled and not await killswitch.prepare_reload(
+            divert.TPROXY_MARK
+        ):
             return None
         try:
             await self._reselect_latest()
@@ -1274,7 +1056,9 @@ class SingBoxWatchdogDeps:
         for _ in range(3):
             revision = self._state.egress_revision
             snap = self._state.snapshot()
-            target = active_tag(snap) if snap.vpn_on else "direct"
+            if not snap.vpn_on:
+                raise RuntimeError("VPN switched off during recovery")
+            target = active_tag(snap)
             if target is None:
                 raise RuntimeError("VPN is on without a current intended node")
             if self._config_path is not None:
@@ -1313,19 +1097,17 @@ class SingBoxWatchdogDeps:
         async def _reselect() -> None:
             await self._reselect_latest()
 
+        if not self._state.snapshot().vpn_on:
+            return False, "VPN switched off before recovery"
         ok, msg = await self._service.restart(after=_reselect)
-        if not ok:
+        if not ok and self._state.snapshot().vpn_on:
             # A corrupt cache.db can wedge startup after an unclean power-off
             # (the #1 home "reboot" is unplugging the router): retry once without
             # it. `restart_without_cache` puts it back if that does not help,
             # which is the difference between a dead node being an outage until
             # it returns and an outage for good — see its docstring.
             ok, msg = await self._service.restart_without_cache(after=_reselect)
-        if (
-            ok
-            and getattr(self._service, "_capture_enabled", False)
-            and not await self.ensure_capture()
-        ):
+        if ok and self._service.capture_enabled and not await self.ensure_capture():
             return False, "capture/selector readiness failed after watchdog restart"
         return ok, msg
 

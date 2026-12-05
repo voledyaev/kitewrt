@@ -234,3 +234,24 @@ async def test_failed_capture_teardown_never_stops_listener_or_reports_direct(
     ok, message = await svc.stop(may_release=lambda: True)
     assert not ok and "capture teardown failed" in message
     assert events == ["protect"]
+
+
+async def test_failed_release_retries_after_process_stops(protected_service, monkeypatch):
+    svc, _ = protected_service
+    svc.remove_capture = AsyncMock(return_value=True)
+    release = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(service.egress_guard, "release", release)
+    assert svc.off_cleanup_pending
+    assert not (await svc.stop())[0]
+    assert svc.off_cleanup_pending
+    assert (await svc.stop())[0]
+    assert not svc.off_cleanup_pending
+
+
+async def test_reapplying_verified_off_does_not_interrupt_forwarding(protected_service):
+    svc, events = protected_service
+    svc.off_cleanup_pending = False
+    svc._process_state = AsyncMock(return_value=False)
+    svc.capture_state = AsyncMock(return_value=False)
+    assert (await svc.stop())[0]
+    assert events == []

@@ -3,17 +3,14 @@
 Pure: `build_config(snap) -> dict`. No I/O — `service.py` serialises and
 writes it. The shape is the one validated by `sing-box check` on the router.
 
-Server switching and on/off do NOT regenerate this config — they're live
-Clash API calls against the `selector`. This config is rewritten only when
-the *set* of servers, the routing rules, or the DNS upstream change.
+A server switch can use the live selector. Off stops the managed service;
+On materializes the current settings before resuming interception.
 
 Capture is a `tproxy` inbound fed by the netfilter rules in kitewrt.divert.
 *We* install those — the mangle chain, the fwmark ip rule and its route table —
 because a tproxy inbound gets handed an already-established socket rather than
 raw packets, so someone has to tell the kernel which packets to hand over. This
-is the setup proven on the Flint 2 (OpenWrt/fw3). On/off stays a pure selector
-switch: the capture stays installed and "off" routes captured traffic to
-`direct`.
+is the setup proven on the Flint 2 (OpenWrt/fw3).
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from kitewrt import divert
-from kitewrt.endpoints import pin
+from kitewrt.endpoints import bypass_endpoints, pin
 from kitewrt.rulesets import kinds, localize
 from kitewrt.singbox.dns import DNS_BOOTSTRAP, build_dns
 from kitewrt.singbox.outbound import build_outbound, outbound_tag
@@ -142,8 +139,7 @@ def build_config(
     selector = {
         "type": "selector",
         "tag": SELECTOR_TAG,
-        # `direct` is a member so on/off is a pure selector switch (no
-        # process restart): off → select `direct`, on → select a server.
+        # Direct is also the default of a configuration with no selected node.
         "outbounds": [*server_tags, "direct"],
         "default": selector_default(snap),
     }
@@ -160,6 +156,18 @@ def build_config(
     if ruleset_dir is not None and rule_sets:
         rule_sets = localize(rule_sets, ruleset_dir)
     route = build_route(snap.rules or None, rule_sets or None, SELECTOR_TAG)
+    endpoints = bypass_endpoints(snap)
+    if endpoints:
+        # Keep the outer connection direct even on kernels without xt_set.
+        # Only match a real packet destination, never a camouflage SNI.
+        route["rules"].insert(
+            2,
+            {
+                "inbound": TPROXY_TAG,
+                "ip_cidr": [f"{ip}/32" for ip in sorted(set(endpoints.values()))],
+                "outbound": "direct",
+            },
+        )
     if snap.vpn_on and active_tag(snap) is None:
         # A hand-edited state or an invalid restored reference must not turn
         # VPN-on into direct internet. Reject before DNS and user direct rules;
@@ -199,6 +207,7 @@ def build_config(
                 for tag, kind in {**kinds(snap.rule_sets, None), **(ruleset_kinds or {})}.items()
                 if kind == "domain"
             },
+            endpoint_hosts={name: ip for name, ip in endpoints.items() if name != ip},
         ),
         "inbounds": [
             # LAN capture. The netfilter divert (kitewrt.divert) hands us the

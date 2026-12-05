@@ -139,11 +139,14 @@ export interface ExitIp {
 }
 
 export interface ConnTarget {
+  outcome: "expected" | "unexpected" | "timeout" | "error";
+  http_status: number | null;
   name: string;
   ok: boolean;
   ms: number | null;
 }
 
 export interface Connectivity {
+  path: "proxy" | "direct" | "pending";
   targets: ConnTarget[];
 }

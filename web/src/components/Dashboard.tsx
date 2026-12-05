@@ -11,50 +11,41 @@ import {
 import { fmtBytes, fmtPct, fmtRate, fmtRelative, fmtTemp } from "../format";
 import type {
   AppState,
+  Connectivity,
   ConnTarget,
   ExitIp,
   MetricsSample,
   PingResult,
 } from "../types";
-import { IconCheck, IconCross, IconDash } from "./icons";
+import { IconCheck, IconCross } from "./icons";
 import { ActionButton, Banner, GapRecord, Panel, Stat } from "./parts";
 import { StatusPath } from "./StatusPath";
 
 // Best-effort public exit IP. Refetches when the VPN toggles (the exit changes)
 // and every 30 s; failures just leave it null so the row shows a dash.
-function useExitIp(vpnOn: boolean): ExitIp | null {
-  const [info, setInfo] = useState<ExitIp | null>(null);
+function useExitIp(pathKey: string, applying: boolean, vpnOn: boolean): ExitIp | null {
+  const [reading, setReading] = useState<{ key: string; value: ExitIp } | null>(null);
   useEffect(() => {
+    if (applying) return;
     let alive = true;
-    const timers: ReturnType<typeof setTimeout>[] = [];
-    // Clear on failure rather than keeping the last answer. This is the one row
-    // on the card that reads as ground truth about egress, and it was the only
-    // fact with no freshness beside it — so with the endpoint failing it went on
-    // showing the tunnel's exit next to "Your LAN is on the open internet right
-    // now". Showing nothing is the honest answer; `received_at` was added to
-    // `capture` for exactly this reason.
-    const load = () =>
-      api
-        .getExitIp()
-        .then((d) => alive && setInfo(d))
-        .catch(() => alive && setInfo(null));
-    load(); // immediately on mount / vpn toggle
-    // A toggle restarts sing-box and then has to complete a Reality handshake,
-    // which does not finish in the couple of seconds a single retry allowed —
-    // so the pre-toggle exit stayed on screen for up to the full 30 s poll.
-    // Re-check on a short ramp instead. The server keys its cache on vpn_on,
-    // so each of these reflects the new tunnel as soon as it is up.
-    for (const ms of [1500, 3000, 5000, 8000, 12000, 18000]) {
-      timers.push(setTimeout(load, ms));
-    }
-    const t = setInterval(load, 30000);
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      try {
+        const value = await api.getExitIp();
+        if (alive) setReading(value.vpn_on === vpnOn ? { key: pathKey, value } : null);
+      } catch {
+        if (alive) setReading(null);
+      } finally {
+        if (alive) timer = setTimeout(load, 30000);
+      }
+    };
+    void load();
     return () => {
       alive = false;
-      timers.forEach(clearTimeout);
-      clearInterval(t);
+      clearTimeout(timer);
     };
-  }, [vpnOn]);
-  return info;
+  }, [pathKey, applying, vpnOn]);
+  return !applying && reading?.key === pathKey ? reading.value : null;
 }
 
 function activeServer(
@@ -167,59 +158,10 @@ function StatRow() {
   );
 }
 
-/** Below the floor the proxied/WAN ratio is meaningless — at a few hundred
- *  bytes a second of background chatter it swings between 0 and 100 on
- *  rounding alone — so it reports nothing rather than noise. */
-function tunnelShare(
-  proxied: number,
-  wan: number,
-  vpnOn: boolean,
-): number | null {
-  if (!vpnOn) return null;
-  const FLOOR = 32 * 1024; // bytes/s
-  if (wan < FLOOR) return null;
-  return Math.round(Math.max(0, Math.min(100, (proxied / wan) * 100)));
-}
-
-/** Where traffic goes and how it is handled — all three are properties of the
- *  path, not of a device, so they read as one line rather than as cards. */
 function RouteLine() {
-  const { state, metrics } = useStore();
+  const { metrics } = useStore();
   const bound = metrics.offload_bound;
-  const vpnOn = state?.vpn_on ?? false;
-  const share = metrics.available
-    ? tunnelShare(
-        (metrics.down_rate ?? 0) + (metrics.up_rate ?? 0),
-        (metrics.wan_down_rate ?? 0) + (metrics.wan_up_rate ?? 0),
-        vpnOn,
-      )
-    : null;
-  if (bound == null && !metrics.wan_device && share == null) return null;
-  // A share claim is a claim about where traffic is going, so it is allowed a
-  // hue — but only while the VPN is supposed to be carrying it, and not with an
-  // apply in flight: sing-box is restarting, 0% is expected, and an alarm
-  // colour there is the boy who cried wolf.
-  //
-  // And not when the user's own rules document says traffic should be leaving
-  // the tunnel. `bypass_address` returns whole networks to normal forwarding
-  // before the capture sees them; the owner's document declares 8,640 of them,
-  // and a country-sized bypass list is the ordinary configuration for this
-  // tool. Under it a share below half is not an anomaly, it is the setting
-  // working — so this painted a permanent `text-alarm` on a correctly
-  // functioning router, in the one colour reserved for a verified leak. With no
-  // bypass networks declared, everything is supposed to be captured and a low
-  // share really is worth the hue.
-  //
-  // Zero is the exception to the exception. A bypass list carves networks out
-  // of the capture; it never carves out all of them, so above the measurement
-  // floor a flat 0% means nothing whatsoever reached the tunnel, and that is
-  // anomalous no matter what the rules document says.
-  const bypassing = (state?.rules_bypass_count ?? 0) > 0;
-  const anomalous = share === 0 || (share != null && share < 50 && !bypassing);
-  const shareTone =
-    share != null && anomalous && !state?.applying
-      ? "text-alarm"
-      : "text-base-content/70";
+  if (bound == null && !metrics.wan_device) return null;
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-1 px-1">
       {metrics.wan_device && (
@@ -239,106 +181,73 @@ function RouteLine() {
           </span>
         </span>
       )}
-      {share != null && (
-        <span
-          className="lbl txt-faint"
-          title={
-            bypassing
-              ? `Share of the WAN traffic that goes through the tunnel. Your routing rules deliberately keep ${state?.rules_bypass_count} networks out of it, so this is expected to sit below 100%.`
-              : "Share of the WAN traffic that goes through the tunnel. Your routing rules bypass no networks, so anything well under 100% is traffic escaping the capture."
-          }
-        >
-          through the tunnel <span className={shareTone}>{share}%</span>
-        </span>
-      )}
+
     </div>
   );
 }
 
-/** Monochrome, deliberately.
- *
- *  A reachable target is not a claim about the user's traffic. During a leak
- *  every one of these is reachable, fast and ticked — because the internet is
- *  working perfectly, through the ISP — so three `text-secure` ticks could sit
- *  directly under a red LEAKING card, which is the exact misreading the panel's
- *  own right-hand label exists to head off. A state hue here was arguing with
- *  that label in the palette's loudest channel.
- *
- *  The three silhouettes already differ (tick / cross / dash), and prominence
- *  carries the rest: a failed probe is the one worth noticing, so it gets full
- *  contrast, a pass sits a step back, and "not told yet" a step further. */
-function ReachMark({ ok }: { ok: boolean | null }) {
-  if (ok === true) return <IconCheck size={12} className="txt-muted" />;
-  if (ok === false) return <IconCross size={12} className="text-base-content" />;
-  return <IconDash size={12} className="txt-faint" />;
+function probeLabel(target: ConnTarget): string {
+  if (target.outcome === "unexpected") return `HTTP ${target.http_status}`;
+  if (target.outcome === "timeout") return "Timed out";
+  if (!target.ok) return "Connection failed";
+  return target.ms == null ? "OK" : `${target.ms} ms`;
 }
 
-function Reachability({ leaking }: { leaking: boolean }) {
-  const [targets, setTargets] = useState<ConnTarget[] | null>(null);
+function Reachability({ vpnOn, applying }: { vpnOn: boolean; applying: boolean }) {
+  const [result, setResult] = useState<Connectivity | null | "failed">(null);
   useEffect(() => {
+    if (applying) return;
     let alive = true;
-    const load = () =>
-      api
-        .getConnectivity()
-        .then((d) => alive && setTargets(d.targets))
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 15000);
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      try {
+        const result = await api.getConnectivity();
+        if (alive) setResult(result);
+      } catch {
+        if (alive) setResult("failed");
+      } finally {
+        if (alive) timer = setTimeout(load, 15000);
+      }
+    };
+    void load();
     return () => {
       alive = false;
-      clearInterval(t);
+      clearTimeout(timer);
     };
-  }, []);
-  // The probe result itself is a strict boolean server-side; the third state
-  // here is "we have not been told yet", which is a real thing to say and not
-  // the same as "unreachable".
-  const rows: { name: string; ok: boolean | null; ms: number | null }[] =
-    targets ?? [
-      { name: "Google", ok: null, ms: null },
-      { name: "Cloudflare", ok: null, ms: null },
-      { name: "GitHub", ok: null, ms: null },
-    ];
+  }, [applying]);
+  const measured = !applying && result && result !== "failed" &&
+    result.path === (vpnOn ? "proxy" : "direct") ? result : null;
   return (
     <Panel
-      label="reachability"
-      right={
-        // The single most misleading panel on the page during a leak: every
-        // target is reachable, fast, and ticked, because the internet is
-        // working perfectly — through the ISP. Say so here, where someone
-        // reading three ticks would otherwise take them as reassurance.
-        <span className={`lbl ${leaking ? "text-alarm" : "txt-faint"}`}>
-          {leaking ? "reachable ≠ protected" : "via current path"}
-        </span>
-      }
+      label="router reachability"
+      right={<span className="lbl txt-faint">
+        {measured ? (measured.path === "proxy" ? "via local proxy" : "via direct route") : null}
+      </span>}
     >
-      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
-        {rows.map((t) => (
+      {measured ? <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+        {measured.targets.map((t) => (
           <div
             key={t.name}
             className="flex items-center gap-2 rounded-field border border-base-300 bg-base-100 px-3 py-2.5"
           >
-            <ReachMark ok={t.ok} />
+            {t.ok ? <IconCheck size={12} className="txt-muted" /> : <IconCross size={12} />}
             <span className="text-body">{t.name}</span>
             <span className="tnum lbl ml-auto txt-faint">
-              {t.ok == null
-                ? "—"
-                : t.ok
-                  ? t.ms != null
-                    ? `${t.ms} ms`
-                    : "ok"
-                  : "unreachable"}
+              {probeLabel(t)}
             </span>
           </div>
         ))}
-      </div>
+      </div> : <p className="text-sm txt-muted">
+        {applying ? "Waiting for the route change…" :
+          result === "failed" ? "Could not load probe results. Retrying…" : "Checking sites…"}
+      </p>}
     </Panel>
   );
 }
 
-function Flows({ leaking }: { leaking: boolean }) {
-  const { state, metrics } = useStore();
+function Flows() {
+  const { metrics } = useStore();
   const top = metrics.top ?? [];
-  const vpnOn = state?.vpn_on ?? false;
   return (
     <Panel
       label="top flows"
@@ -351,26 +260,7 @@ function Flows({ leaking }: { leaking: boolean }) {
       }
     >
       {top.length === 0 ? (
-        // An empty table is not the same fact in every state, and rendering one
-        // "No active flows" for all of them throws away the most damning
-        // evidence the dashboard has: an idle proxy underneath a busy uplink.
-        leaking ? (
-          <p className="py-1 text-body leading-relaxed text-alarm">
-            sing-box has no connections at all — while the uplink is moving{" "}
-            <span className="tnum font-mono">
-              {fmtRate(metrics.wan_down_rate ?? undefined)}
-            </span>
-            . None of that traffic is reaching the tunnel.
-          </p>
-        ) : !vpnOn ? (
-          <p className="py-1 text-body txt-faint">
-            vpn is off — nothing to count
-          </p>
-        ) : !metrics.available ? (
-          <p className="py-1 text-body txt-faint">connecting…</p>
-        ) : (
-          <p className="py-1 text-body txt-faint">no active flows</p>
-        )
+        <p className="py-1 text-body txt-faint">no active flows</p>
       ) : (
         <ul className="space-y-1">
           {top.map((f) => (
@@ -390,9 +280,7 @@ function Flows({ leaking }: { leaking: boolean }) {
                 className={`lbl shrink-0 rounded-[3px] border px-1.5 py-px ${
                   f.proxied
                     ? "border-secure/40 text-secure"
-                    : leaking
-                      ? "border-alarm text-alarm"
-                      : "border-base-300 txt-faint"
+                    : "border-base-300 txt-faint"
                 }`}
               >
                 {f.proxied ? "tunnel" : "direct"}
@@ -408,25 +296,16 @@ function Flows({ leaking }: { leaking: boolean }) {
   );
 }
 
-function Devices({ leaking }: { leaking: boolean }) {
+function Devices() {
   const { metrics } = useStore();
   const clients = metrics.clients ?? [];
   return (
     <Panel
-      label="LAN devices"
-      right={<span className="lbl txt-faint">proxied only</span>}
+      label="source addresses"
+      right={<span className="lbl txt-faint">seen by sing-box</span>}
     >
       {clients.length === 0 ? (
-        leaking ? (
-          <p className="py-1 text-body leading-relaxed text-alarm">
-            no device is reaching the proxy. Every host on this LAN is talking to
-            the internet directly.
-          </p>
-        ) : (
-          <p className="py-1 text-body txt-faint">
-            no active devices
-          </p>
-        )
+        <p className="py-1 text-body txt-faint">no sources reported</p>
       ) : (
         <ul className="space-y-1">
           {clients.map((c) => (
@@ -450,16 +329,17 @@ function Devices({ leaking }: { leaking: boolean }) {
 
 export function Dashboard() {
   const { state, metrics, busy, clock, run } = useStore();
-  const { h, ageMs, stale, capture } = useHealth();
-  const exit = useExitIp(state?.vpn_on ?? false);
+  const { h, ageMs, stale } = useHealth();
+  const pathKey = JSON.stringify([state?.vpn_on, state?.active_server?.subscription_id,
+    state?.active_server?.server_id, state?.applying, state?.last_apply?.at]);
+  const exit = useExitIp(pathKey, !!state?.applying, !!state?.vpn_on);
   if (!state) return null;
 
-  const leaking = h.level === "alarm";
   const last = state.last_apply;
 
   // Both watchdog capture events ride on `last_apply`, and only one of them is
   // an apply. Split them back out: the unhealed one is a standing alarm, the
-  // self-healed one is a record of a window that already leaked, and a genuine
+  // self-healed one records an earlier missing hook, and a genuine
   // apply failure is neither.
   const lostBanner = state.last_error === CAPTURE_LOST_MSG;
   const healedGap = !!last?.ok && last.msg === CAPTURE_GAP_MSG;
@@ -479,9 +359,9 @@ export function Dashboard() {
       {lostBanner && (
         <Banner
           level="alarm"
-          title={CAPTURE_LOST_MSG}
+          title="LAN capture missing"
           at={last ? fmtRelative(last.at, clock) : undefined}
-          body="The watchdog re-asserted the capture and it did not hold. Until it does, every device on this LAN is reaching the internet through your ISP."
+          body="KiteWrt could not restore its firewall rules. Retry or switch the VPN off to release the LAN."
           actions={
             <>
               <ActionButton
@@ -513,7 +393,6 @@ export function Dashboard() {
 
       <StatusPath
         h={h}
-        capture={capture}
         ageMs={ageMs}
         stale={stale}
         vpnOn={state.vpn_on}
@@ -530,11 +409,11 @@ export function Dashboard() {
           blank exactly when someone is debugging why they turned it off. */}
       <StatRow />
       <RouteLine />
-      <Reachability leaking={leaking} />
-      {(state.vpn_on || (metrics.top ?? []).length > 0) && (
+      <Reachability key={pathKey} vpnOn={state.vpn_on} applying={state.applying} />
+      {state.vpn_on && metrics.available && (
         <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
-          <Flows leaking={leaking} />
-          <Devices leaking={leaking} />
+          <Flows />
+          <Devices />
         </div>
       )}
     </div>

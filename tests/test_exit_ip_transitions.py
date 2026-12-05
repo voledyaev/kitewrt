@@ -145,3 +145,11 @@ async def test_failed_state_write_does_not_advance_egress_revision(tmp_path, mon
         await state.update(lambda d: setattr(d, "vpn_on", True))
     assert state.egress_revision == revision
     assert not state.snapshot().vpn_on
+
+
+async def test_successful_http_without_an_ip_is_unavailable(tmp_path):
+    state = State(tmp_path / "state.json")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ip=invalid"))
+    ) as client:
+        assert not (await exit_ip(request(), state, client)).available

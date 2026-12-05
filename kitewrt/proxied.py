@@ -102,6 +102,15 @@ class ProxiedFetcher:
             yield self._proxied
 
     @contextlib.asynccontextmanager
+    async def client_for_path(self, vpn_on: bool) -> AsyncIterator[httpx.AsyncClient]:
+        """Select exactly one transport for an observation; never fall back."""
+        if vpn_on:
+            async with self._proxy_client() as client:
+                yield client
+        else:
+            yield self._direct
+
+    @contextlib.asynccontextmanager
     async def stream(
         self, method: str, url: str, *, allow_direct: bool = True, **kwargs: Any
     ) -> AsyncIterator[httpx.Response]:

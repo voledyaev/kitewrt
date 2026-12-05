@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import gzip
 import io
+import secrets
 import shlex
 import tarfile
 import tempfile
@@ -509,6 +510,25 @@ async def ensure_ipset(router: Router) -> None:
             "in your rules will do nothing, so all traffic stays proxied "
             "(and off the router's hardware fast path)"
         )
+
+
+async def ensure_nft_guard(router: Router) -> None:
+    """Check native inet-table support on both fw3 and fw4 before changing state."""
+    from kitewrt.egress_guard import _rules
+
+    # Check every expression and the actual kernel modules in a dry run.
+    # No production firewall state is changed by nft --check.
+    batch = _rules(["eth0"], ["198.51.100.7"]).replace("inet kitewrt_guard", "inet kitewrt_probe")
+    probe = "printf %s " + shlex.quote(batch) + " | nft --check -f /proc/self/fd/0"
+    rc, _, _ = await router.run(probe, timeout=10)
+    if rc:
+        await router.opkg_update()
+        # fw4 images may already ship nftables-json; fw3 feeds call it nftables.
+        await router.run("opkg install nftables || opkg install nftables-json", timeout=180)
+        rc, _, _ = await router.run(probe, timeout=10)
+        if rc:
+            fail("this router cannot create the native nftables inet guard required for VPN-on")
+    ok("native nftables guard supported")
 
 
 async def ensure_iptables(router: Router) -> None:
@@ -1169,7 +1189,8 @@ async def install_init_scripts(
     await router.upload_bytes(kitewrt_init_bytes, KITEWRT_INIT, mode=0o755)
     if guard_init_bytes is not None:
         await router.upload_bytes(guard_init_bytes, GUARD_INIT, mode=0o755)
-        await router.run(f"{GUARD_INIT} enable", check=False, timeout=15.0)
+        # Drop the old S96 symlink before enabling the earlier boot hook.
+        await router.run(f"{GUARD_INIT} disable && {GUARD_INIT} enable", check=True, timeout=15.0)
     await router.run(f"{SINGBOX_INIT} enable", check=False, timeout=15.0)
     await router.run(f"{KITEWRT_INIT} enable", check=False, timeout=15.0)
     ok("init scripts installed + enabled")
@@ -1212,29 +1233,14 @@ async def setup_firewall(router: Router) -> None:
     is router-origin, which the stock `wan` zone already masquerades. Both
     sections are removed on install so an upgrade from the tun era converges.
 
-    The two IPv6 rules matter more than they used to, because the capture is
-    IPv4-only — `kitewrt.divert` speaks `iptables`, not `ip6tables`.
-
-    The egress DROP is the obvious half: forwarded LAN IPv6 would otherwise
-    follow the default lan→wan path straight out the WAN, exposing the real
-    IPv6 address. That is the exact deanonymization this tool exists to
-    prevent, and it is invisible to the IPv4 exit-IP check.
-
-    The DNS REJECT is the half that is easy to miss. odhcpd advertises the
-    router as a resolver over IPv6, and dnsmasq listens on the LAN's v6
-    addresses. A client that picks the v6 resolver sends queries to the router
-    over IPv6 — which is INPUT, not FORWARD, so the egress DROP never sees it
-    — and dnsmasq forwards them to the ISP in cleartext while the VPN is on
-    and the exit-IP check reads green. REJECT rather than DROP so clients fail
-    over to the IPv4 resolver immediately instead of waiting out a timeout;
-    that path is captured.
-
-    Both are family-scoped, so IPv4 is untouched. All sections are named, so
-    re-running converges rather than stacking duplicates."""
-    info("configuring fw3 (MSS clamp + WAN-UI block + IPv6 egress block)")
+    VPN-only IPv6 policy now lives alongside the firewall-independent
+    forwarding guard. Arm that guard before migrating an existing On router.
+    """
+    info("configuring firewall and migrating VPN-only IPv6 policy")
     await router.run(f"mkdir -p {REMOTE_DATA}", check=True, timeout=15.0)
     await router.upload_bytes(_MSS_CLAMP_SCRIPT, MSS_CLAMP_PATH, mode=0o755)
     script = f"""set -e
+/bin/sh {REMOTE_APP}/kitewrt/guard.sh --boot-policy
 # Left over from the tun era — TPROXY needs neither (see the docstring).
 uci -q delete firewall.{_FW_ZONE} || true
 uci -q delete firewall.{_FW_FWD} || true
@@ -1254,66 +1260,15 @@ uci set firewall.{_FW_BLOCK_UI}.src='wan'
 uci set firewall.{_FW_BLOCK_UI}.proto='tcp'
 uci set firewall.{_FW_BLOCK_UI}.dest_port='{WEB_UI_PORT}'
 uci set firewall.{_FW_BLOCK_UI}.target='DROP'
-uci -q delete firewall.{_FW_BLOCK_V6} || true
-# `src='*'`, not `src='lan'`. A zone-scoped rule lands in that zone's forward
-# chain only, so a guest SSID, an IoT VLAN or any second bridge egressed IPv6
-# untouched — measured with a packet sniffer, `vpn_on=True` and the capture
-# healthy: TCP, UDP and DNS all reached the far side over v6, and since fw3's
-# masquerade is v4-only the destination saw the client's real global address.
-# That is the deanonymization this rule exists to prevent, and it is invisible
-# to the IPv4 exit-IP check. The wildcard puts the jump in FORWARD itself,
-# ahead of the per-zone dispatch, so it covers every source zone the way the
-# IPv4 capture's unconditional PREROUTING hook already does.
-#
-# **`dest='*'` for the same reason, and not for symmetry.** `dest='wan'` made
-# fw4 render this as a jump into `drop_to_wan`, a chain holding only the devices
-# in the fw4 `wan` zone — so when the v6 uplink is not a member of that zone the
-# chain is EMPTY and the rule drops nothing. Measured on stock 24.10:
-# `vpn_on: true`, `last_apply.ok: true`, the exit-IP check green, and a LAN
-# client with a global v6 address got 3/3 ping6 replies from the internet while
-# the proxy log stayed empty. The v4 capture does not have this problem because
-# it derives the uplink from the actual default route; the v6 block derived it
-# from zone membership, and the two disagree the moment a second uplink, an LTE
-# failover or a 6in4/WireGuard tunnel lands on a device nobody assigned to
-# `wan`. A default armsr install has an empty `wan` zone, so this was
-# latent-dead out of the box.
-#
-# The ULA ACCEPT below keeps routed v6 between local zones working, mirroring
-# the reserved-range RETURNs the IPv4 chain already has — a blanket forward DROP
-# would otherwise also cut LAN-to-guest v6, which is not egress and was never
-# the target. Verified on fw4 that config order is preserved, so the ACCEPT
-# really does precede the DROP; same-bridge traffic never reaches FORWARD at
-# all, so only inter-zone routing is affected either way.
 uci -q delete firewall.{_FW_ALLOW_V6_LOCAL} || true
-uci set firewall.{_FW_ALLOW_V6_LOCAL}=rule
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.name='kitewrt-allow-ipv6-local'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.src='*'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.dest='*'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.dest_ip='fc00::/7'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.family='ipv6'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.proto='all'
-uci set firewall.{_FW_ALLOW_V6_LOCAL}.target='ACCEPT'
-uci set firewall.{_FW_BLOCK_V6}=rule
-uci set firewall.{_FW_BLOCK_V6}.name='kitewrt-block-ipv6-egress'
-uci set firewall.{_FW_BLOCK_V6}.src='*'
-uci set firewall.{_FW_BLOCK_V6}.dest='*'
-uci set firewall.{_FW_BLOCK_V6}.family='ipv6'
-uci set firewall.{_FW_BLOCK_V6}.proto='all'
-uci set firewall.{_FW_BLOCK_V6}.target='DROP'
+uci -q delete firewall.{_FW_BLOCK_V6} || true
 uci -q delete firewall.{_FW_BLOCK_V6_DNS} || true
-uci set firewall.{_FW_BLOCK_V6_DNS}=rule
-uci set firewall.{_FW_BLOCK_V6_DNS}.name='kitewrt-block-ipv6-dns'
-uci set firewall.{_FW_BLOCK_V6_DNS}.src='*'
-uci set firewall.{_FW_BLOCK_V6_DNS}.dest_port='53'
-uci set firewall.{_FW_BLOCK_V6_DNS}.family='ipv6'
-uci set firewall.{_FW_BLOCK_V6_DNS}.proto='tcp udp'
-uci set firewall.{_FW_BLOCK_V6_DNS}.target='REJECT'
 uci commit firewall
 mkdir -p {SINGBOX_DIR} {REMOTE_DATA}
 /etc/init.d/firewall reload
 """
     await router.run(script, check=True, timeout=60.0)
-    ok("firewall configured (MSS clamp + WAN-UI block + IPv6 egress/DNS block)")
+    ok("firewall configured (MSS clamp + WAN-UI block)")
 
 
 # Prints "stale" when the running sing-box executes a binary that has since been
@@ -1468,6 +1423,12 @@ ipset destroy {_BYPASS_SET}_probe 2>/dev/null
 exit 0
 """
     await router.run(script, check=False, timeout=90.0)
+    if (await router.run("command -v nft", timeout=5))[0] == 0:
+        await router.run(
+            "printf '%s\\n' 'add table inet kitewrt_guard' 'delete table inet kitewrt_guard' | nft -f /proc/self/fd/0",
+            check=True,
+            timeout=10,
+        )
     ok("LAN capture removed")
 
 
@@ -1499,52 +1460,52 @@ async def remove_services(router: Router) -> None:
         await router.run(f"rm -f {init}", check=False, timeout=10.0)
 
 
-def build_restore_kit(installer_dir: Path, kitewrt_dir: Path) -> bytes:
-    """A tar.gz of the installer and the daemon source, laid out so that
-    `python3 -m installer --local` runs from where it is unpacked. Leaves out
-    offline artifacts (tens of MB of tarballs; the restore downloads instead)
-    and caches. Deterministic (mtime 0) so an unchanged kit uploads identically."""
+def build_restore_bootstrap(installer_dir: Path) -> bytes:
+    """Ship the installer code used to collect and restore the on-device snapshot."""
     skip = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".DS_Store", "artifacts"}
     buf = io.BytesIO()
     with (
         gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
         tarfile.open(fileobj=gz, mode="w") as tar,
     ):
-        for root, arc in ((installer_dir, "installer"), (kitewrt_dir, "kitewrt")):
-            for path in sorted(root.rglob("*")):
-                rel = path.relative_to(root)
-                if any(p in skip for p in rel.parts) or path.suffix == ".pyc":
-                    continue
-                info_ = tar.gettarinfo(str(path), arcname=f"{arc}/{rel}")
-                info_.mtime = 0
-                info_.uid = info_.gid = 0
-                info_.uname = info_.gname = ""
-                if path.is_file():
-                    with path.open("rb") as fh:
-                        tar.addfile(info_, fh)
-                else:
-                    tar.addfile(info_)
+        for path in sorted(installer_dir.rglob("*")):
+            rel = path.relative_to(installer_dir)
+            if any(p in skip for p in rel.parts) or path.suffix == ".pyc":
+                continue
+            info_ = tar.gettarinfo(str(path), arcname=f"installer/{rel}")
+            info_.mtime = 0
+            info_.uid = info_.gid = 0
+            info_.uname = info_.gname = ""
+            if path.is_file():
+                with path.open("rb") as fh:
+                    tar.addfile(info_, fh)
+            else:
+                tar.addfile(info_)
     return buf.getvalue()
 
 
 async def install_restore_kit(router: Router, kit: bytes, restore_sh: bytes, hook: bytes) -> None:
-    """Let the router put kitewrt back by itself after a firmware upgrade.
-
-    The upgrade keeps /etc/kitewrt (settings) and wipes the rest, and until now
-    the only way back was re-running this installer from a computer — measured
-    twice on the Flint 2. So the installer leaves a copy of itself and the
-    daemon source in /etc/kitewrt/restore (kept), plus a boot hook in
-    /etc/uci-defaults (kept via keep.d). After an upgrade the hook finds the
-    install gone and the settings present, and runs this same installer on the
-    router in `--local` mode. See installer/resources/restore.sh.
-    """
-    info("leaving a restore kit so a firmware upgrade reinstalls kitewrt by itself")
-    await router.upload_bytes(kit, f"{RESTORE_DIR}/kit.tgz", mode=0o600)
-    await router.upload_bytes(restore_sh, f"{RESTORE_DIR}/restore.sh", mode=0o755)
-    await router.upload_bytes(hook, RESTORE_HOOK, mode=0o644)
-    ok(
-        "after a firmware upgrade kitewrt reinstalls itself (log: /etc/kitewrt/data/logs/restore.log)"
-    )
+    """Install the compatible boot hook and publish a verified userspace snapshot."""
+    info("saving the deployed daemon, managed runtime, dependencies and sing-box for recovery")
+    stage = "/tmp/kitewrt-kit-" + secrets.token_hex(8)
+    await router.run(f"umask 077; mkdir {stage}", check=True)
+    try:
+        # The Mac supplies the bootstrap code. The payload is taken from the
+        # installed system, including hotfixes absent from the source checkout.
+        await router.upload_bytes(kit, f"{stage}/source.tgz", mode=0o600)
+        # The new hook supports the previous kit until the snapshot commits.
+        await router.upload_bytes(restore_sh, f"{RESTORE_DIR}/restore.sh", mode=0o755)
+        await router.upload_bytes(hook, RESTORE_HOOK, mode=0o644)
+        await router.run(
+            f"set -e; cd {stage}; tar -xzf source.tgz; "
+            f'py={REMOTE_PYTHON}; [ -x "$py" ] || py=python3; '
+            'umask 077; "$py" -B -m installer.recovery pack',
+            check=True,
+            timeout=600,
+        )
+    finally:
+        await _tidy(router, f"rm -rf {stage}")
+    ok("verified recovery snapshot saved (boot log: /etc/kitewrt/data/logs/restore.log)")
 
 
 async def remove_app(router: Router) -> None:

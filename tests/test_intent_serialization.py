@@ -7,7 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
-from kitewrt import dataplane, killswitch
+from kitewrt import dataplane, egress_guard, killswitch
 from kitewrt.singbox.config import SELECTOR_TAG, active_tag, build_config
 from kitewrt.state import ActiveServerRef, State
 
@@ -16,6 +16,7 @@ from tests.test_dataplane_singbox import FakeClash, FakeService, _data, _server
 
 @pytest.fixture(autouse=True)
 def no_real_firewall(monkeypatch):
+    monkeypatch.setattr(egress_guard, "hold", AsyncMock(return_value=True))
     monkeypatch.setattr(killswitch, "sweep", AsyncMock(return_value=True))
     monkeypatch.setattr(killswitch, "prepare_boot", AsyncMock(return_value=True))
     monkeypatch.setattr(killswitch, "prepare_reload", AsyncMock(return_value=True))
@@ -56,7 +57,6 @@ def plane_for(tmp_path, state, service, clash):
         state=state,
         config_path=tmp_path / "config.json",
         reselect_delay=0,
-        unusable_delay=0,
     )
 
 
@@ -145,7 +145,7 @@ async def test_structure_change_during_validation_never_promotes_old_snapshot(tm
 
 
 async def test_selector_confirmation_rechecks_changed_intent(tmp_path):
-    state = await configured_state(tmp_path)
+    state = await configured_state(tmp_path, vpn_on=True)
     cfg = build_config(state.snapshot())
     entered, resume = asyncio.Event(), asyncio.Event()
 
@@ -160,12 +160,11 @@ async def test_selector_confirmation_rechecks_changed_intent(tmp_path):
     plane = plane_for(tmp_path, state, FakeService(), clash)
     task = asyncio.create_task(plane._select_latest_after_reload(cfg, "direct"))
     await asyncio.wait_for(entered.wait(), 1)
-    await state.update(lambda d: setattr(d, "vpn_on", True))
+    await state.update(lambda d: setattr(d, "vpn_on", False))
     resume.set()
-    await asyncio.wait_for(task, 1)
-    assert await clash.current(SELECTOR_TAG) == active_tag(state.snapshot())
-    assert clash.selects[0][1] == "direct"
-    assert clash.selects[-1][1] != "direct"
+    with pytest.raises(RuntimeError, match="switched off"):
+        await asyncio.wait_for(task, 1)
+    assert clash.selects == [(SELECTOR_TAG, active_tag(state.snapshot()))]
 
 
 async def test_selector_confirmation_refuses_new_node_absent_from_running_config(tmp_path):
@@ -189,8 +188,9 @@ async def test_stale_off_fallback_does_not_stop_new_on_intent(tmp_path):
     state = await configured_state(tmp_path, vpn_on=True)
     service = FakeService()
     plane = plane_for(tmp_path, state, service, FakeClash())
-    ok, msg = await plane._fall_back_direct("old off recovery")
-    assert not ok and "intent changed" in msg
+    stale_off = state.snapshot()
+    stale_off.vpn_on = False
+    assert (await plane.apply(stale_off))[0]
     assert service.stops == 0
 
 
@@ -203,8 +203,11 @@ async def test_ready_live_apply_releases_launch_guards(tmp_path, vpn_on):
     service.capture_installed = True
     plane = plane_for(tmp_path, state, service, clash)
     assert await plane.apply(snap) == (True, "")
-    killswitch.release_reload.assert_awaited_once_with(dataplane.divert.TPROXY_MARK)
-    killswitch.sweep.assert_awaited_once()
+    if vpn_on:
+        killswitch.release_reload.assert_awaited_once_with(dataplane.divert.TPROXY_MARK)
+        killswitch.sweep.assert_awaited_once()
+    else:
+        assert service.stops == 1 and not service.capture_installed
 
 
 async def test_guard_cleanup_failure_stays_explicit_and_bounded(tmp_path):
@@ -220,12 +223,13 @@ async def test_guard_cleanup_failure_stays_explicit_and_bounded(tmp_path):
 
 
 async def test_cleanup_rearms_guards_if_new_on_intent_arrives(tmp_path):
-    state = await configured_state(tmp_path)
+    state = await configured_state(tmp_path, vpn_on=True)
     clash = FakeClash()
-    await clash.select(SELECTOR_TAG, "direct")
+    await clash.select(SELECTOR_TAG, active_tag(state.snapshot()))
     plane = plane_for(tmp_path, state, FakeService(running=True), clash)
 
     async def changed(_mark):
+        await state.update(lambda d: setattr(d, "vpn_on", False))
         await state.update(lambda d: setattr(d, "vpn_on", True))
         return True
 
@@ -237,18 +241,12 @@ async def test_cleanup_rearms_guards_if_new_on_intent_arrives(tmp_path):
     killswitch.sweep.assert_not_awaited()
 
 
-async def test_watchdog_restart_uses_on_intent_that_arrives_during_start(tmp_path):
+async def test_watchdog_restart_cannot_start_service_while_off(tmp_path):
     state = await configured_state(tmp_path)
-    cfg = tmp_path / "config.json"
-    cfg.write_text(json.dumps(build_config(state.snapshot())))
-    service, clash = PausedFirstStart(), FakeClash()
-    deps = dataplane.SingBoxWatchdogDeps(state, service, clash, config_path=cfg, reselect_delay=0)
-    task = asyncio.create_task(deps.restart())
-    await asyncio.wait_for(service.entered.wait(), 1)
-    await state.update(lambda d: setattr(d, "vpn_on", True))
-    service.resume.set()
-    assert await asyncio.wait_for(task, 1) == (True, "")
-    assert clash.selects == [(SELECTOR_TAG, active_tag(state.snapshot()))]
+    service = FakeService(running=False)
+    deps = dataplane.SingBoxWatchdogDeps(state, service, FakeClash())
+    assert not (await deps.restart())[0]
+    assert service.reloads == 0
 
 
 async def test_watchdog_correction_uses_latest_node_after_controller_wait(tmp_path):
@@ -286,9 +284,13 @@ async def test_watchdog_correction_uses_latest_node_after_controller_wait(tmp_pa
 async def test_watchdog_restores_and_releases_launch_guards_only_when_ready(tmp_path, vpn_on):
     state = await configured_state(tmp_path, vpn_on=vpn_on)
     service, clash = FakeService(running=True), FakeClash()
-    service._capture_enabled = True
+    service.capture_enabled = True
     await clash.select(SELECTOR_TAG, active_tag(state.snapshot()) if vpn_on else "direct")
     deps = dataplane.SingBoxWatchdogDeps(state, service, clash)
+    if not vpn_on:
+        assert not await deps.ensure_capture()
+        assert service.capture_calls == 0
+        return
     assert await deps.ensure_capture()
     killswitch.release_reload.assert_awaited_once()
     killswitch.sweep.assert_awaited_once()
@@ -299,7 +301,7 @@ async def test_watchdog_off_giveup_does_not_release_when_new_on_arrives(tmp_path
     entered, resume = asyncio.Event(), asyncio.Event()
 
     class Service(FakeService):
-        _capture_enabled = True
+        capture_enabled = True
         released = False
 
         async def stop(self, *, may_release):
@@ -324,7 +326,7 @@ async def test_readiness_and_guard_release_exclude_concurrent_managed_restart(tm
     reading, resume, restarted = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     class Service(FakeService):
-        _capture_enabled = True
+        capture_enabled = True
 
         async def restart(self, *, after=None):
             async with self.op_lock():
@@ -359,7 +361,7 @@ async def test_readiness_and_guard_release_exclude_concurrent_managed_restart(tm
 async def test_invalid_on_apply_protects_existing_direct_capture_before_validation(tmp_path):
     state = await configured_state(tmp_path, vpn_on=True)
     service, clash = FakeService(running=False), FakeClash()
-    service._capture_enabled = True
+    service.capture_enabled = True
     service.capture_installed = True
     service.check_result = False, "invalid config"
     await clash.select(SELECTOR_TAG, "direct")
@@ -434,7 +436,7 @@ async def test_valid_new_node_can_replace_old_off_config_without_proxy_rollback(
 ):
     state, path, old = await new_node_on_state(tmp_path, malformed_old=malformed_old)
     service, clash = FakeService(running=False), FakeClash()
-    service._capture_enabled = True
+    service.capture_enabled = True
     service.capture_installed = True
     await clash.select(SELECTOR_TAG, "direct")
     plane = plane_for(tmp_path, state, service, clash)
@@ -453,7 +455,7 @@ async def test_failed_new_node_restores_old_bytes_without_starting_unsafe_direct
     state, path, old = await new_node_on_state(tmp_path, malformed_old=malformed_old)
 
     class Service(FakeService):
-        _capture_enabled = True
+        capture_enabled = True
         protected_stops = 0
 
         async def stop_protected(self):
@@ -476,11 +478,13 @@ async def test_failed_new_node_restores_old_bytes_without_starting_unsafe_direct
     killswitch.release_reload.assert_not_awaited()
 
 
-async def test_explicit_off_during_failed_new_candidate_can_restore_old_direct(tmp_path):
+async def test_explicit_off_during_failed_new_candidate_stops_without_restarting_old_direct(
+    tmp_path,
+):
     state, path, old = await new_node_on_state(tmp_path)
 
     class Service(FakeService):
-        _capture_enabled = True
+        capture_enabled = True
 
         async def restart_without_cache(self, *, after=None):
             self.cache_drops += 1
@@ -498,12 +502,13 @@ async def test_explicit_off_during_failed_new_candidate_can_restore_old_direct(t
     await clash.select(SELECTOR_TAG, "direct")
     plane = plane_for(tmp_path, state, service, clash)
     ok, msg = await plane.apply(state.snapshot())
-    assert not ok and "cache retry failed" in msg  # requested candidate still failed
-    assert service.reloads == 3 and service.running
+    assert not ok and "switched off" in msg
+    assert service.reloads == 2 and not service.running
+    assert service.stops == 1
     assert path.read_bytes() == old
     assert await clash.current(SELECTOR_TAG) == "direct"
     assert not state.snapshot().vpn_on
-    killswitch.release_reload.assert_awaited_once()
+    assert not service.capture_installed
 
 
 async def test_rollback_copy_read_io_error_still_aborts_promotion(tmp_path):

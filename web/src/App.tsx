@@ -215,10 +215,8 @@ function CannotReach({ why }: { why: string }) {
           This page cannot reach the router.
         </h1>
         <p className="mt-2.5 max-w-[58ch] text-body leading-relaxed txt-muted">
-          Nothing here can tell you whether your traffic is protected — not that
-          it is, and not that it isn&apos;t. The daemon may be restarting, or
-          this device may no longer be on its network. Retrying every few
-          seconds.
+          The dashboard will retry automatically. Check that this device is
+          connected to the router&apos;s network.
         </p>
         <p className="mt-3 font-mono text-micro txt-faint">
           <bdi>{why}</bdi>

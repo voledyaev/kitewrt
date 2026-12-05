@@ -469,7 +469,7 @@ def test_dns_resolvers_direct_fake_doh_and_local():
     # No user rules → LAN-names rule first, then the catch-all (all A/AAAA → fake).
     assert dns["rules"] == [
         {"domain_suffix": ["lan", "localhost"], "server": DNS_LOCAL},
-        {"query_type": ["A", "AAAA"], "server": DNS_FAKE},
+        {"query_type": ["A", "AAAA"], "server": DNS_FAKE, "rewrite_ttl": 0},
     ]
 
 
@@ -486,11 +486,16 @@ def test_dns_mirrors_user_routing_rules():
         # LAN-names rule always comes first.
         {"domain_suffix": ["lan", "localhost"], "server": DNS_LOCAL},
         # The same ordered proxy decision applies to addresses and other queries.
-        {"domain_suffix": ["example.net"], "query_type": ["A", "AAAA"], "server": DNS_FAKE},
+        {
+            "domain_suffix": ["example.net"],
+            "query_type": ["A", "AAAA"],
+            "server": DNS_FAKE,
+            "rewrite_ttl": 0,
+        },
         {"domain_suffix": ["example.net"], "server": DNS_PROXY},
         {"domain_suffix": [".example"], "server": DNS_DIRECT},
         # catch-all appended last: remaining foreign A/AAAA → fake IP
-        {"query_type": ["A", "AAAA"], "server": DNS_FAKE},
+        {"query_type": ["A", "AAAA"], "server": DNS_FAKE, "rewrite_ttl": 0},
     ]
 
 

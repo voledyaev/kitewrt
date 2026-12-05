@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { api, UNREACHABLE_PREFIX } from "../api";
 import { useStore } from "../store";
-import { useHealth } from "../useHealth";
 import type { PingResult, Server, Subscription } from "../types";
 import {
   countryCode,
@@ -11,7 +10,6 @@ import {
   pingLabel,
   pingTone,
 } from "../format";
-import { PathChain } from "./StatusPath";
 import { ActionButton, Panel } from "./parts";
 import { ActionSep, Actions, Field, Reveal, TextInput, useConfirm } from "./ui";
 
@@ -26,7 +24,7 @@ import { ActionSep, Actions, Field, Reveal, TextInput, useConfirm } from "./ui";
 // talk about. A subscription where half the nodes are blocked (the ordinary
 // case this tool exists for) rendered as a screen of the exact red that means
 // "your LAN is on the open internet right now". It now takes the treatment
-// `ReachMark` already uses for a failed probe: full contrast, because the
+// the dashboard already uses for a failed probe: full contrast, because the
 // failure is the row worth noticing, plus the strikethrough it always had.
 const PING_TONE: Record<string, string> = {
   fast: "text-base-content/75",
@@ -151,7 +149,7 @@ function ServerTile({
           // The filled pair is the theme's own primary/primary-content, the
           // same combination the Fastest button uses.
           <span className="lbl ml-auto rounded-[3px] bg-primary px-1 py-px font-semibold text-primary-content">
-            active
+            selected
           </span>
         )}
       </div>
@@ -255,7 +253,7 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
       // the quote and the question mark to the wrong end.
       title: `Delete "⁨${sub.label}⁩"?`,
       body: clears
-        ? "The active server is in this subscription, so the VPN will be turned off and traffic will go straight out until you pick another one."
+        ? "Deleting the selected server clears your selection and turns the router VPN off."
         : undefined,
       confirmLabel: "Delete",
     });
@@ -309,7 +307,7 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
               <>
                 <span aria-hidden>·</span>
                 <span className="text-primary">
-                  active{" "}
+                  selected{" "}
                   <span className="font-semibold normal-case tracking-normal">
                     <bdi>{activeServer?.name ?? activeId}</bdi>
                   </span>
@@ -317,6 +315,7 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
               </>
             )}
           </div>
+          {!state.vpn_on && !empty && <p className="text-meta txt-muted">Turn VPN on to test servers.</p>}
           <Reveal
             what="subscription source"
             value={sub.source}
@@ -328,9 +327,9 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
         <Actions>
           <ActionButton
             tone="primary"
-            disabled={busyOrApplying || ranking || empty}
+            disabled={!state.vpn_on || busyOrApplying || ranking || empty}
             busy={autoSelecting}
-            title="Delay-test every server through the proxy and switch to the fastest"
+            title={state.vpn_on ? "Select the server with the lowest measured delay" : "Turn VPN on to test servers"}
             onClick={() => autoSelect(sub.id)}
           >
             {autoSelecting ? "finding…" : "fastest"}
@@ -339,8 +338,9 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
             // Was enabled with no servers, where the daemon answers 400
             // "subscription has no servers" — a button whose only outcome is
             // an error toast.
-            disabled={busyOrApplying || ranking || empty}
+            disabled={!state.vpn_on || busyOrApplying || ranking || empty}
             busy={testing}
+            title={state.vpn_on ? "Measure delay through each server" : "Turn VPN on to test servers"}
             onClick={() => testSubscription(sub.id)}
           >
             {testing ? "testing…" : "test"}
@@ -579,39 +579,13 @@ export function SubscriptionsSection() {
   );
 }
 
-/** The empty state is the only screen where this product gets to say what it
- *  is, and the previous one ("Get started · Add your first VLESS subscription
- *  to begin.") spent it on an instruction. It should spend it on the claim —
- *  and, being honest, on the fact that nothing is protected yet.
- *
- *  It is also the one screen that used to make that claim on its own authority.
- *  App renders it whenever there are no subscriptions, and it hardcoded "no
- *  tunnel configured / Nothing is protected yet" plus the `off` chain — so a
- *  router reporting `vpn_on: true` with a live capture was told the exact
- *  opposite of what health.ts had concluded, with the status pill, the tabs,
- *  the dashboard and the VPN switch all hidden behind it. App now refuses to
- *  route here unless health agrees (see `showOnboarding`), and this component
- *  refuses to draw the chain from anything but the real verdict, so neither
- *  half can drift on its own. */
 export function Onboarding() {
-  const { h, capture } = useHealth();
   return (
     <div className="mx-auto max-w-2xl">
       <section className="rounded-box border border-base-300 bg-base-200 p-5 sm:p-7">
-        <div className="lbl text-inert">no tunnel configured</div>
-        <h1 className="mt-2 text-read font-semibold leading-[1.25] tracking-[-0.01em] sm:text-display">
-          Nothing is protected yet.
+        <h1 className="text-read font-semibold leading-[1.25] tracking-[-0.01em] sm:text-display">
+          Add your first subscription
         </h1>
-        <p className="mt-2.5 max-w-[58ch] text-body leading-relaxed txt-muted">
-          KiteWrt diverts every packet leaving this LAN into a tunnel you
-          choose, and tells you plainly when it stops doing that. Right now it
-          is forwarding your traffic the way any router would — in the clear.
-        </p>
-
-        <div className="mt-5 rounded-field border border-base-300 bg-base-100/60 p-4">
-          <PathChain level={h.level} capture={capture} />
-        </div>
-
         <p className="mt-5 text-body txt-muted">
           The source can be an HTTP(S) URL to a subscription list, or a single{" "}
           <code className="rounded bg-base-300/60 px-1 py-0.5 font-mono text-micro">

@@ -39,7 +39,6 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
-from kitewrt.off_mode import full_stop_on_off
 from kitewrt.singbox.route import PROXY_ALIAS, default_route_rules
 
 DNS_PROXY = "dns-proxy"
@@ -204,6 +203,7 @@ def build_dns(
     user_rules: list[dict[str, Any]] | None = None,
     direct_dns: str = "",
     dns_rule_sets: set[str] | None = None,
+    endpoint_hosts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the `dns` block.
 
@@ -253,15 +253,26 @@ def build_dns(
     # fake IP (instant; real resolution deferred to the proxy exit). Non-A/AAAA
     # foreign queries fall past this to `final` (DoH over the proxy).
     rules.append({"query_type": ["A", "AAAA"], "server": DNS_FAKE})
-    if full_stop_on_off():
-        for rule in rules:
-            if rule["server"] == DNS_FAKE:
-                rule["rewrite_ttl"] = 0
+    for rule in rules:
+        if rule["server"] == DNS_FAKE:
+            rule["rewrite_ttl"] = 0
+
+    # A client dialling its own VPN needs the exact address the firewall
+    # bypasses. Resolving it to FakeIP would send the outer tunnel back to us.
+    endpoint_servers = []
+    if endpoint_hosts:
+        endpoint_servers.append(
+            {"type": "hosts", "tag": "vpn-endpoints", "predefined": endpoint_hosts}
+        )
+        rules.insert(
+            0, {"domain": sorted(endpoint_hosts), "server": "vpn-endpoints", "rewrite_ttl": 0}
+        )
 
     return {
         "servers": [
             proxy_server,
             bootstrap_server,
+            *endpoint_servers,
             _direct_server(direct_dns),
             {"type": "fakeip", "tag": DNS_FAKE, "inet4_range": FAKEIP_INET4},
             # Router-local resolver for *.lan / localhost (see the LAN-names

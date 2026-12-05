@@ -51,6 +51,11 @@ def main() -> None:
         "automatic restore after a firmware upgrade)",
     )
     group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--refresh-recovery",
+        action="store_true",
+        help="snapshot the installed router without restarting services (uses SSH keys by default)",
+    )
     group.add_argument("--uninstall", action="store_true", help="uninstall instead of install")
     group.add_argument(
         "--probe",
@@ -77,7 +82,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.local:
-        if args.uninstall or args.probe or args.target:
+        if args.uninstall or args.probe or args.target or args.refresh_recovery:
             parser.error("--local installs on this machine; it takes no target or mode")
         artifacts = Path(args.artifacts_dir) if args.artifacts_dir else None
         try:
@@ -96,11 +101,15 @@ def main() -> None:
         password = os.environ.get(args.password_env, "")
         if not password:
             ui.fail(f"env var {args.password_env} is empty")
+    elif args.refresh_recovery:
+        password = ""
     else:
         password = ui.prompt_password(args.target)
 
     try:
-        if args.probe:
+        if args.refresh_recovery:
+            asyncio.run(flows.do_refresh_recovery(host, user, password, port=args.port))
+        elif args.probe:
             asyncio.run(flows.do_probe(host, user, password, port=args.port))
         elif args.uninstall:
             asyncio.run(flows.do_uninstall(host, user, password, port=args.port))

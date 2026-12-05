@@ -211,22 +211,7 @@ def test_server_addresses_cover_literal_and_pinned_hosts():
 async def test_a_devices_own_tunnel_to_our_server_is_not_captured(tmp_path):
     """Shadowrocket on a LAN laptop to the same server rode inside our tunnel,
     and every sing-box restart cut it. Its address joins the bypass set."""
-    from kitewrt.dataplane import SingBoxDataPlane
-
-    seen: list = []
-
-    class Svc:
-        def set_bypass(self, nets):
-            seen.append(list(nets))
-
-        async def is_running(self):
-            return False
-
-        async def capture_state(self):
-            return False
-
-        async def stop(self):
-            return True, ""
+    from tests.test_dataplane_singbox import FakeClash, FakeService, _plane
 
     srv = Server(id="ams.example.net:443", name="a", country="NL", host="ams.example.net", port=443)
     d = Data(
@@ -234,9 +219,22 @@ async def test_a_devices_own_tunnel_to_our_server_is_not_captured(tmp_path):
         endpoints={"ams.example.net": ResolvedEndpoint(ip="87.199.195.89", at="t")},
         rules_bypass_address=["5.0.0.0/8"],
     )
-    plane = SingBoxDataPlane(Svc(), object(), config_path=tmp_path / "c.json")
-    await plane.apply(d)  # vpn off, nothing running → falls back direct
-    assert seen[0] == ["5.0.0.0/8", "87.199.195.89/32"]
+    d.vpn_on = True
+    d.active_server = ActiveServerRef(subscription_id="s", server_id=srv.id)
+    service = FakeService()
+    plane = _plane(service, FakeClash(), tmp_path)
+    for ip in ["87.199.195.89", "8.8.8.8"]:
+        d.endpoints[srv.host].ip = ip
+        assert (await plane.apply(d))[0]
+        assert service.bypass == ["5.0.0.0/8", f"{ip}/32"]
+        cfg = build_config(d)
+        record = next(s for s in cfg["dns"]["servers"] if s["type"] == "hosts")
+        assert record["predefined"] == {srv.host: ip}
+        assert cfg["dns"]["rules"][0]["server"] == record["tag"]
+        assert any(
+            r.get("ip_cidr") == [f"{ip}/32"] and r.get("outbound") == "direct"
+            for r in cfg["route"]["rules"]
+        )
 
 
 def _ob(params):
@@ -353,3 +351,33 @@ async def test_an_unresolvable_host_is_warned_about_once(tmp_path, monkeypatch, 
     await refresh(st, _client({}))
     assert any("resolves again" in r.getMessage() for r in caplog.records)
     assert "v6only.example.net" not in endpoints._unresolved
+
+
+def test_shared_vmess_or_plugin_address_excludes_even_a_dedicated_alias():
+    import base64
+    import json
+
+    from kitewrt.endpoints import bypass_endpoints
+    from kitewrt.vless import parse_vmess_link
+
+    payload = {
+        "add": "edge.example",
+        "port": "443",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "net": "ws",
+        "type": "none",
+        "ps": "CDN",
+    }
+    vmess = parse_vmess_link("vmess://" + base64.b64encode(json.dumps(payload).encode()).decode())
+    ss = vmess.model_copy(update={"type": "shadowsocks", "params": {"plugin": "v2ray-plugin;tls"}})
+    alias = vmess.model_copy(update={"type": "vless", "host": "dedicated.example", "params": {}})
+    for shared in (vmess, ss):
+        snap = Data(
+            subscriptions=[
+                Subscription(id="s", label="", source="x", fetched_at="t", servers=[alias, shared])
+            ],
+            endpoints={
+                k: ResolvedEndpoint(ip="8.8.8.8", at="t") for k in (alias.host, shared.host)
+            },
+        )
+        assert not bypass_endpoints(snap)

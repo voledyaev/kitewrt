@@ -956,7 +956,7 @@ async def test_routes_work_against_the_production_fetcher(tmp_path):
         httpx.Response(200, text="ip=203.0.113.7\nloc=NL\n"),
     )
     inner = httpx.AsyncClient(transport=httpx.MockTransport(routes.handle))
-    fetcher = ProxiedFetcher(inner, httpx.AsyncClient())
+    fetcher = ProxiedFetcher(inner, httpx.AsyncClient(transport=httpx.MockTransport(routes.handle)))
     app = create_app(State(tmp_path / "state.json"), FakePipeline(), fetcher)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -991,11 +991,11 @@ async def test_connectivity_probes_targets(setup):
     from kitewrt.routes.connectivity import TARGETS
 
     client, _, _, routes = setup
-    for _name, url in TARGETS:
-        routes.add(url, httpx.Response(204))
+    for _name, url, expected in TARGETS:
+        routes.add(url, httpx.Response(expected))
     r = await client.get("/api/connectivity")
     body = r.json()
-    assert {t["name"] for t in body["targets"]} == {n for n, _ in TARGETS}
+    assert {t["name"] for t in body["targets"]} == {n for n, _, _ in TARGETS}
     assert all(t["ok"] for t in body["targets"])
 
 
@@ -1008,10 +1008,11 @@ async def test_connectivity_marks_unreachable_on_error(setup):
     from kitewrt.routes.connectivity import TARGETS
 
     routes.add(TARGETS[0][1], boom)  # Google fails
-    for _name, url in TARGETS[1:]:
+    for _name, url, _ in TARGETS[1:]:
         routes.add(url, httpx.Response(200))
     body = (await client.get("/api/connectivity")).json()
     by_name = {t["name"]: t for t in body["targets"]}
+    assert by_name["Google"]["outcome"] == "error"
     assert by_name["Google"]["ok"] is False
     assert by_name["Cloudflare"]["ok"] is True
 

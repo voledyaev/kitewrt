@@ -53,17 +53,14 @@ function DnsCard() {
       <p className="mb-3 max-w-[70ch] text-body leading-relaxed txt-muted">
         {isAuto ? (
           <>
-            <span className="text-base-content/80">Automatic</span> — nothing to
-            set up. Home-region names resolve through this router&apos;s own
-            resolver (your ISP&apos;s, which picks the nearest CDN); foreign
-            names never leave the tunnel; the VPN servers&apos; own addresses
-            are looked up over encrypted DNS and remembered, so a DNS block
-            cannot take a server down.
+            With VPN on, routing rules choose which names use the router&apos;s
+            resolver. KiteWrt resolves VPN server names separately to establish
+            the connection. With VPN off, devices use their usual DNS settings.
           </>
         ) : (
           <>
             <span className="text-base-content/80">Custom</span> — overriding
-            the automatic choice below.
+            the automatic choice while the router VPN is on.
           </>
         )}
       </p>
@@ -74,7 +71,7 @@ function DnsCard() {
         <form onSubmit={save} className="mt-3.5 space-y-3.5">
           <Field
             label="encrypted dns (doh)"
-            hint={`Used for the VPN servers' own names and for rare foreign lookups inside the tunnel. Empty = automatic (${AUTO_DOH_URL}, then other public DoH, then the router's resolver). Must be an IP address, not a hostname.`}
+            hint={`Enter an HTTPS URL with an IP address. Automatic uses ${AUTO_DOH_URL}.`}
           >
             <TextInput
               mono
@@ -87,7 +84,7 @@ function DnsCard() {
           </Field>
           <Field
             label="direct dns"
-            hint="A resolver IP for home-region names. Empty = automatic (this router's resolver). Set one only if your ISP's DNS is broken or you want a specific regional resolver."
+            hint="Resolver IP for names routed to direct DNS. Leave empty to use this router's resolver."
           >
             <TextInput
               mono
@@ -164,15 +161,7 @@ function RulesCard() {
   const resetToDefault = async () => {
     const ok = await confirm({
       title: "Drop this rules document?",
-      body: (
-        <>
-          Everything goes back through the tunnel — including the{" "}
-          <span className="tnum">{state!.rules_bypass_count}</span> network
-          {state!.rules_bypass_count === 1 ? "" : "s"} currently kept out of it.
-          That is more traffic protected and, on this hardware, noticeably less
-          of it offloaded.
-        </>
-      ),
+      body: "This removes the imported rules and bypass networks. KiteWrt will use its built-in routing rules.",
       confirmLabel: "Reset to default",
       danger: false,
     });
@@ -210,11 +199,7 @@ function RulesCard() {
                 {state!.rules_bypass_count}
               </span>{" "}
               network{state!.rules_bypass_count === 1 ? "" : "s"} bypass the
-              tunnel. Traffic to them leaves through your ISP in the clear and
-              stays on the router's hardware fast path — which is the point, but
-              it is also the part of your traffic the dashboard's{" "}
-              <span className="lbl">through the tunnel</span> figure is
-              measuring against.
+              tunnel. Connections to these networks use ordinary router forwarding.
             </p>
           )}
 
@@ -274,10 +259,8 @@ function RulesCard() {
       ) : (
         <div className="space-y-3.5">
           <p className="max-w-[70ch] text-body leading-relaxed txt-muted">
-            No document is loaded, so everything goes through the VPN and only
-            private/LAN networks stay direct. Point this at a sing-box
-            route-rules JSON document to decide otherwise — including which
-            networks bypass the tunnel entirely.
+            KiteWrt is using its built-in rules. Import a sing-box route-rules
+            document to choose which destinations use the proxy or go direct.
           </p>
           <form
             className="flex max-w-xl flex-wrap items-end gap-2"
@@ -345,12 +328,9 @@ function BackupCard() {
   return (
     <Panel label="backup">
       <p className="mb-4 max-w-[70ch] text-body leading-relaxed txt-muted">
-        A firmware upgrade keeps your settings, but a reset or a new router does
-        not. Keep a copy.{" "}
-        <span className="text-base-content/80">
-          The file contains your subscriptions&apos; credentials
-        </span>{" "}
-        — store it like a password.
+        Save a copy before upgrading firmware, resetting the router or moving
+        to another device. Store the file securely because it includes your
+        subscription credentials.
       </p>
       <Actions>
         {/* A link, not a button: the browser saves the attachment itself.
