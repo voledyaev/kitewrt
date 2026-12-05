@@ -1184,3 +1184,25 @@ async def test_vpn_off_still_rewrites_a_stale_config(tmp_path):
 
     on_disk = json.loads((tmp_path / "config.json").read_text())
     assert _structural_key(on_disk) == _structural_key(build_config(changed))
+
+
+async def test_full_stop_releases_without_building_and_refuses_off_probes(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from kitewrt import off_mode
+
+    marker = tmp_path / "full-stop"
+    marker.touch()
+    monkeypatch.setattr(off_mode, "FULL_STOP_MARKER", marker)
+    svc = FakeService(running=True)
+    svc.stop = AsyncMock(return_value=(True, ""))
+    plane = _plane(svc, FakeClash(), tmp_path)
+    off = _data(vpn_on=False)
+    assert await plane.apply(off) == (True, "")
+    assert svc.stop.call_args.kwargs["may_release"]()
+    assert not (await plane.ensure_materialized(off))[0]
+    assert not (tmp_path / "config.json").exists()
+    assert svc.reloads == 0
+    dns = build_config(_data())["dns"]
+    assert {rule.get("rewrite_ttl") for rule in dns["rules"] if rule["server"] == "dns-fake"} == {0}
+    assert all("rewrite_ttl" not in rule for rule in dns["rules"] if rule["server"] != "dns-fake")

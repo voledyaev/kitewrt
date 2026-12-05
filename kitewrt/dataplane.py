@@ -29,6 +29,7 @@ from typing import Any, Protocol
 
 from kitewrt import diag, divert, killswitch, rulesets
 from kitewrt.endpoints import server_addresses
+from kitewrt.off_mode import full_stop_on_off
 from kitewrt.rules import parse_singbox_rules
 from kitewrt.rulesets import ensure_present
 from kitewrt.singbox.clash import ClashClient, ClashError
@@ -259,6 +260,10 @@ class SingBoxDataPlane:
             return await self._apply_locked(self._current_snapshot(snap))
 
     async def _apply_locked(self, snap: Data) -> tuple[bool, str]:
+        if not snap.vpn_on and full_stop_on_off():
+            return await self._service.stop(
+                may_release=lambda: not self._current_snapshot(snap).vpn_on
+            )
         # Refresh the bypass list before anything installs the capture: it is
         # rebuilt from this on every ensure_capture(), including the watchdog's.
         # The rules' bypass list plus the VPN servers themselves — see
@@ -541,6 +546,8 @@ class SingBoxDataPlane:
         # The supplied route snapshot is not authoritative after that await.
         running = await self._service.is_running()
         snap = self._current_snapshot(snap)
+        if not snap.vpn_on and full_stop_on_off():
+            return False, "Turn the VPN on to test servers"
         cfg = self._build(snap)
         key = _structural_key(cfg)
         if running and self._disk_key() == key:
@@ -952,6 +959,8 @@ class SingBoxWatchdogDeps:
 
     async def _ensure_capture_locked(self) -> bool:
         snap = self._state.snapshot()
+        if not snap.vpn_on and full_stop_on_off():
+            return False
         if snap.vpn_on:
             revision = getattr(self._state, "egress_revision", 0)
             target = active_tag(snap)
@@ -985,7 +994,11 @@ class SingBoxWatchdogDeps:
         if self._state.snapshot().vpn_on:
             return
         if getattr(self._service, "_capture_enabled", False):
-            await self._service.stop(may_release=lambda: not self._state.snapshot().vpn_on)
+            ok, msg = await self._service.stop(
+                may_release=lambda: not self._state.snapshot().vpn_on
+            )
+            if not ok and not self._state.snapshot().vpn_on:
+                raise RuntimeError(msg)
         else:
             await self._service.stop()
 
