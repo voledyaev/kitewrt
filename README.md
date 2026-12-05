@@ -126,6 +126,16 @@ It also scrubs the generated sing-box config down to a credential-free one, remo
 - [docs/development.md](./docs/development.md) — tests, the web build, CI, project layout
 - [examples/rules-example.json](./examples/rules-example.json) — annotated routing-rules example
 
+## Fully stop the tunnel when switching VPN off
+
+Create `/etc/kitewrt/full-stop-on-off` and reapply the current VPN setting.
+In this mode, Off stops the managed sing-box service and removes KiteWrt's
+LAN interception. Clients can use the router's ordinary DNS and WAN, including
+to connect with their own VPN. Server delay tests require On. FakeIP answers have
+TTL 0 and are valid for the current DNS transaction. Previously cached answers
+keep their original lifetime, and applications may need to reconnect.
+Remove the marker and reapply to restore the default selector-based behavior.
+
 ## License
 
 [MIT](./LICENSE) © voledyaev

@@ -39,6 +39,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 
+from kitewrt.off_mode import full_stop_on_off
 from kitewrt.singbox.route import PROXY_ALIAS, default_route_rules
 
 DNS_PROXY = "dns-proxy"
@@ -252,6 +253,10 @@ def build_dns(
     # fake IP (instant; real resolution deferred to the proxy exit). Non-A/AAAA
     # foreign queries fall past this to `final` (DoH over the proxy).
     rules.append({"query_type": ["A", "AAAA"], "server": DNS_FAKE})
+    if full_stop_on_off():
+        for rule in rules:
+            if rule["server"] == DNS_FAKE:
+                rule["rewrite_ttl"] = 0
 
     return {
         "servers": [

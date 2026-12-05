@@ -23,6 +23,10 @@ CONFIG=/etc/sing-box/config.json
 
 start_service() {
     [ -f "$CONFIG" ] || return 0
+    if [ -f /etc/kitewrt/full-stop-on-off ] &&
+       [ "$(jsonfilter -i /etc/kitewrt/data/state.json -e '@.vpn_on' 2>/dev/null)" = false ]; then
+        return 0
+    fi
     procd_open_instance
     procd_set_param command /bin/sh /usr/lib/kitewrt/kitewrt/guard.sh --launch-singbox "$BIN" "$CONFIG"
     procd_set_param respawn

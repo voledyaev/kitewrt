@@ -869,3 +869,20 @@ async def test_unreachable_banner_comes_back_after_an_apply_wipes_it():
     # One report per failing tick from the second on; the real report_fault
     # makes the repeats free reads while the banner is up.
     assert deps.fault_reports.count("node_unreachable") == 3
+
+
+async def test_full_stop_cleans_stray_service_without_rearming_capture(monkeypatch, tmp_path):
+    from kitewrt import off_mode
+
+    marker = tmp_path / "full-stop"
+    marker.touch()
+    monkeypatch.setattr(off_mode, "FULL_STOP_MARKER", marker)
+    deps = FakeDeps()
+    deps._vpn_on = False
+    watchdog = Watchdog(deps)
+    assert await watchdog._tick(0) == 0
+    assert deps.capture_removals == 1
+    assert deps.restart_calls == deps.capture_calls == 0
+    deps._is_running = False
+    assert await watchdog._tick(0) == 0
+    assert deps.capture_removals == 1

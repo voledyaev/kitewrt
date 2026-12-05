@@ -38,6 +38,7 @@ import contextlib
 import logging
 from typing import Protocol
 
+from kitewrt.off_mode import full_stop_on_off
 from kitewrt.state import now_iso
 
 logger = logging.getLogger(__name__)
@@ -243,6 +244,12 @@ class Watchdog:
                 self._deferred = 0
             capture_up = await self._deps.capture_installed()
             self._deps.record_capture_state(capture_up)
+            if not self._deps.vpn_on() and full_stop_on_off():
+                if capture_up or await self._deps.process_alive() or failures:
+                    await self._deps.remove_capture()
+                self._down_streak = 0
+                self._unreachable_streak = 0
+                return 0
             if capture_up:
                 # A capture we can see ends the episode, so the next time one
                 # goes missing gets its own single repair attempt.
