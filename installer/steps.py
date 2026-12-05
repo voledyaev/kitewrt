@@ -78,12 +78,12 @@ SINGBOX_INIT = "/etc/init.d/singbox"
 # the data plane binary is linked, so it wants its own proving run, not a
 # drive-by during a version bump.
 #
-# Target: sing-box 1.14.4, including Go 1.26.10 and refreshed CA certificates. 1.14.2 was checked on the
+# Target: sing-box 1.14.7. 1.14.2 was checked on the
 # Flint 2 (aarch64, musl, GL.iNet 4.11 / OpenWrt 21.02): the generated config
 # passes `sing-box check` with no deprecation warnings and carries traffic.
 # 1.14 needed two config changes (no `independent_cache`; no address-filter
 # rule-sets in DNS rules — see kitewrt.rulesets.classify).
-SINGBOX_VERSION = "1.14.4"
+SINGBOX_VERSION = "1.14.7"
 SINGBOX_URL_TMPL = (
     "https://github.com/SagerNet/sing-box/releases/download/"
     "v{ver}/sing-box-{ver}-linux-{goarch}.tar.gz"
@@ -93,9 +93,9 @@ SINGBOX_URL_TMPL = (
 # exists because the ISP blocks GitHub), so verify before trusting it. Arches
 # without a pinned hash are installed with a warning rather than blocked.
 SINGBOX_SHA256 = {
-    "arm64": "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
-    "amd64": "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
-    "armv7": "fd164ed45ebc784f657a3e1d0e0ad0f68afdcff864ee57122c2cfed3ddb80a00",
+    "arm64": "281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a",
+    "amd64": "f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a",
+    "armv7": "3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6",
 }
 
 
@@ -113,7 +113,7 @@ SINGBOX_SHA256 = {
 # every pin, and the number this comment used to give was out by 379.) It also
 # removes the `python3-pip` opkg package (5.4 MB installed) from the
 # requirements, and one more feed that has to be reachable.
-UV_VERSION = "0.13.9"
+UV_VERSION = "0.13.12"
 UV_TARGETS = {
     "arm64": "aarch64-unknown-linux-musl",
     "amd64": "x86_64-unknown-linux-musl",
@@ -121,25 +121,25 @@ UV_TARGETS = {
 }
 UV_SHA256 = {
     "aarch64-unknown-linux-musl": (
-        "37fbb7c5bc66cf99c12aa881949d216181e201dec449772c4329e56487d61179"
+        "a7045ebd5c321a7682c7e4c0eb7e091ac5ce3596967323c5e408962197f34bfd"
     ),
     "x86_64-unknown-linux-musl": (
-        "58ccf5f1792b8a5a88d01bc910ea131a8b3db4a319a17ad5fad75e0845a3e271"
+        "0161ae6528adaf5e9d4520bdbe8d55f88de35a3ee6e1ec2db6da9b0358e859f1"
     ),
     "armv7-unknown-linux-musleabihf": (
-        "477c4d3759aaf68d76e570da03438d80a6445118e2a3d74500a98144c54324db"
+        "029fa66e7293dcc6bcadcb3f78c6ce126a49e5c3d5824e78321450ab67a8e501"
     ),
 }
 UV_URL_TMPL = "https://github.com/astral-sh/uv/releases/download/{ver}/{asset}"
 
 
 PYTHON_VERSION = "3.15.2"
-PYTHON_BUILD = "20261026"
+PYTHON_BUILD = "20261201"
 REMOTE_PYTHON = REMOTE_APP + "/python/bin/python3"
 PYTHON_TARGETS = {"arm64": "aarch64-unknown-linux-musl", "amd64": "x86_64-unknown-linux-musl"}
 PYTHON_SHA256 = {
-    "aarch64-unknown-linux-musl": "2996760114a56a9cbe9111f8a55e8a2e67735c1ff5b5da1bbdedf06ccc26dbb4",
-    "x86_64-unknown-linux-musl": "9723f525ec21a52e5e3b18165ad3d553f1af38aba76125ddae25b156ed9c9202",
+    "aarch64-unknown-linux-musl": "18f60eab06c1bee89a55d6fa150b9365701a92b743918d3ef1e0574abc50f4ec",
+    "x86_64-unknown-linux-musl": "c6451acb97a6dea3c9f2c2a4c19296b784875371a66666a54d2058ff83ae3eee",
 }
 
 
