@@ -31,10 +31,11 @@ export function useHealth(): HealthView {
   const ageMs = captureAgeMs(metrics);
   const stale = metrics.capture != null && (ageMs ?? 0) > STALE_AFTER_MS;
   // Both the seconds AND the frames — see proxyDownDwellElapsed.
-  const proxyDown = proxyDownDwellElapsed(evidence, metrics.received_at ?? 0);
+  const proxyDown = proxyDownDwellElapsed(evidence);
   return {
     h: health({
       vpnOn,
+      serverError: state?.applying ? undefined : state?.last_error,
       lastApplyFailed: state?.last_apply?.ok === false,
       capture: captureForIntent(metrics, vpnChangedAt),
       ageMs: ageMs ?? 0,

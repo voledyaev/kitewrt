@@ -219,6 +219,31 @@ def redacted_state_dict(snap: Data) -> dict[str, Any]:
     return redact_state_dict(snap.model_dump(mode="json"))
 
 
+def _selected_node(data: Data) -> Server | None:
+    ref = data.active_server
+    if ref is None:
+        return None
+    for sub in data.subscriptions:
+        if sub.id == ref.subscription_id:
+            return next((node for node in sub.servers if node.id == ref.server_id), None)
+    return None
+
+
+def _egress_intent(data: Data) -> tuple:
+    # A provider may replace credentials at the same host:port while an apply
+    # or exit check is in flight. Its tag alone cannot identify that session.
+    node = _selected_node(data)
+    ep = data.endpoints.get(node.host) if node is not None else None
+    return (
+        data.vpn_on,
+        data.active_server,
+        node,
+        ep.ip if ep else None,
+        data.applying,
+        data.last_apply,
+    )
+
+
 class State:
     """Async-safe wrapper around the JSON file.
 
@@ -318,21 +343,9 @@ class State:
         return self._data.model_copy(deep=True)
 
     def active_server(self) -> Server | None:
-        """Resolve the active selection to a concrete Server, or None if
-        nothing is selected or the selection points at a server that no
-        longer exists (deleted subscription, refreshed-away server, etc).
-        """
-        ref = self._data.active_server
-        if ref is None:
-            return None
-        for sub in self._data.subscriptions:
-            if sub.id != ref.subscription_id:
-                continue
-            for srv in sub.servers:
-                if srv.id == ref.server_id:
-                    return srv.model_copy(deep=True)
-            return None
-        return None
+        """Return a detached copy of the node selected in the current state."""
+        node = _selected_node(self._data)
+        return node.model_copy(deep=True) if node is not None else None
 
     def has_subscription(self, subscription_id: str) -> bool:
         return any(sub.id == subscription_id for sub in self._data.subscriptions)
@@ -375,12 +388,7 @@ class State:
             fn(candidate)
             self._save_locked(candidate)
             before = self._data
-            if (before.vpn_on, before.active_server, before.applying, before.last_apply) != (
-                candidate.vpn_on,
-                candidate.active_server,
-                candidate.applying,
-                candidate.last_apply,
-            ):
+            if _egress_intent(before) != _egress_intent(candidate):
                 self._egress_revision += 1
             self._data = candidate
             snap = candidate.model_copy(deep=True)
@@ -407,48 +415,53 @@ class State:
         )
         return await self.update(lambda d: d.subscriptions.append(sub))
 
-    async def delete_subscription(self, subscription_id: str) -> Data:
-        """Remove a subscription by ID.
-
-        If the active server was inside it, the active selection is cleared
-        and vpn_on is forced off (so the apply worker stops sing-box rather
-        than running it without a target).
-        """
+    async def delete_subscription(self, subscription_id: str) -> tuple[Data, bool]:
+        """Forget the selection on removal; only an explicit VPN toggle releases the LAN."""
+        selected = False
 
         def mutate(d: Data) -> None:
-            d.subscriptions = [s for s in d.subscriptions if s.id != subscription_id]
-            if d.active_server and d.active_server.subscription_id == subscription_id:
+            nonlocal selected
+            sub = next((s for s in d.subscriptions if s.id == subscription_id), None)
+            if sub is None:
+                raise KeyError(subscription_id)
+            d.subscriptions.remove(sub)
+            selected = (
+                d.active_server is not None and d.active_server.subscription_id == subscription_id
+            )
+            if selected:
                 d.active_server = None
-                d.vpn_on = False
+                d.applying = True
 
-        return await self.update(mutate)
+        return await self.update(mutate), selected
 
     async def replace_subscription_servers(
-        self, subscription_id: str, servers: list[Server]
-    ) -> Data:
-        """Update a subscription's server list (after a refresh or source edit).
+        self, subscription_id: str, servers: list[Server], *, expected: Subscription | None = None
+    ) -> tuple[Data, bool]:
+        """Commit a refresh against its original list and the current VPN intent.
 
-        If the active server was inside this subscription and is no longer in
-        the new server list, the active selection is cleared and vpn_on is
-        forced off.
+        Keep a missing selection by ID: the provider may restore the node on
+        the next refresh. An On intent stays protected while the node is absent.
         """
-        new_servers = list(servers) if servers else []
+        selected = False
 
         def mutate(d: Data) -> None:
-            for sub in d.subscriptions:
-                if sub.id != subscription_id:
-                    continue
-                sub.servers = new_servers
-                sub.fetched_at = now_iso()
-                break
-            if d.active_server is None or d.active_server.subscription_id != subscription_id:
-                return
-            still_present = any(srv.id == d.active_server.server_id for srv in new_servers)
-            if not still_present:
-                d.active_server = None
-                d.vpn_on = False
+            nonlocal selected
+            sub = next((s for s in d.subscriptions if s.id == subscription_id), None)
+            if sub is None:
+                raise KeyError(subscription_id)
+            if expected is not None and (
+                sub.source != expected.source or sub.servers != expected.servers
+            ):
+                raise ValueError("subscription changed while refreshing; try again")
+            sub.servers = list(servers)
+            sub.fetched_at = now_iso()
+            selected = (
+                d.active_server is not None and d.active_server.subscription_id == subscription_id
+            )
+            if selected:
+                d.applying = True
 
-        return await self.update(mutate)
+        return await self.update(mutate), selected
 
     async def merge_pings(self, results: dict[str, int | None]) -> Data:
         """Record ping results, overwriting any prior entries for the same IDs.

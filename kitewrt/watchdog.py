@@ -63,6 +63,7 @@ class WatchdogDeps(Protocol):
     # already correct); `capture_installed` says whether it is live, which is
     # what decides if sing-box is worth supervising with the VPN off — a dead
     # listener behind a live capture black-holes every LAN TCP connection.
+    async def awaiting_configuration(self) -> bool: ...
     async def ensure_capture(self) -> bool: ...
     # True / False / None, where None means "could not tell" (the xtables lock
     # was held past our wait). Callers that act destructively on a False must
@@ -241,6 +242,10 @@ class Watchdog:
                 self._down_streak = 0
                 self._unreachable_streak = 0
                 return 0
+            if await self._deps.awaiting_configuration():
+                self._down_streak = 0
+                self._unreachable_streak = 0
+                return 0
             if await self._deps.is_running():
                 # Process up AND Clash API responding — but that's not the same
                 # as "traffic is exiting". Probe the real exit path so a
@@ -350,12 +355,10 @@ class Watchdog:
 
     async def _check_reachable(self) -> None:
         """With sing-box process-healthy, probe whether the active node actually
-        carries traffic and WARN (once) on a sustained failure.
+        carries traffic and report the current health result.
 
-        Detection only — deliberately no restart (won't revive an unreachable
-        server) and no auto-switch (that would silently override the user's
-        chosen node). Debounced one tick so a cold-handshake blip doesn't cry
-        wolf. A probe error never touches the restart/backoff path.
+        The runtime checks and enforces the exit before publishing this result.
+        Restarting a healthy process cannot revive a dead upstream.
         """
         try:
             reachable = await self._deps.active_reachable()
@@ -368,14 +371,11 @@ class Watchdog:
                 await self._clear_fault("node_unreachable")
             return
         self._unreachable_streak += 1
-        if self._unreachable_streak >= 2:
-            # Every failing tick, not once per episode: any apply in between
-            # (VPN off/on, a switch, a rules change) rewrites last_error, and a
-            # once-only latch then left a green dashboard over a dead tunnel.
-            # report_fault is a no-op read when the banner is already up.
-            self._fault_up["node_unreachable"] = await self._deps.report_fault(
-                now_iso(), "node_unreachable"
-            )
+        # The LAN gate has already closed after both exit targets failed.
+        # Publish that on the first observation; a later apply can replace it.
+        self._fault_up["node_unreachable"] = await self._deps.report_fault(
+            now_iso(), "node_unreachable"
+        )
         if self._unreachable_streak == 2:
             logger.warning(
                 "active node is UP but UNREACHABLE — sing-box is healthy yet the exit "

@@ -12,9 +12,10 @@ import logging
 
 import httpx
 
-from kitewrt.deps import PipelineLike, commit_and_signal
-from kitewrt.fetch import FetchError, fetch_url
-from kitewrt.state import Data, State
+from kitewrt.deps import PipelineLike
+from kitewrt.fetch import FetchError, FetchTransportError, fetch_url
+from kitewrt.proxied import ProxiedFetcher
+from kitewrt.state import State
 from kitewrt.vless import (
     NODE_SCHEMES,
     Server,
@@ -26,7 +27,9 @@ from kitewrt.vless import (
 logger = logging.getLogger(__name__)
 
 
-async def fetch_and_parse(fetcher: httpx.AsyncClient, source: str) -> list[Server]:
+async def fetch_and_parse(
+    fetcher: httpx.AsyncClient, source: str, *, refresh_vpn_on: bool | None = None
+) -> list[Server]:
     """Resolve a subscription source to a server list.
 
     An inline node URI (`vless://…`) IS the node, so it's parsed in place;
@@ -38,13 +41,23 @@ async def fetch_and_parse(fetcher: httpx.AsyncClient, source: str) -> list[Serve
     source, _ = unwrap_subscription_uri(source)
     if source.startswith(NODE_SCHEMES):
         raw: bytes = source.encode()
+    elif refresh_vpn_on is not None and isinstance(fetcher, ProxiedFetcher):
+        # Bind validation and I/O to one path. A direct recovery request must
+        # run the local DNS checks even when the proxy is still listening.
+        if refresh_vpn_on:
+            try:
+                async with fetcher.client_for_path(True) as client:
+                    raw = await fetch_url(client, source, via_proxy=True)
+            except FetchTransportError:
+                if not source.lower().startswith("https://"):
+                    raise
+            else:
+                return parse_subscription(raw)
+        async with fetcher.client_for_path(False) as client:
+            raw = await fetch_url(client, source)
     else:
         raw = await fetch_url(fetcher, source)
     return parse_subscription(raw)
-
-
-def _mark_applying(d: Data) -> None:
-    d.applying = True
 
 
 async def refresh_all(state: State, fetcher: httpx.AsyncClient, pipeline: PipelineLike) -> int:
@@ -59,43 +72,27 @@ async def refresh_all(state: State, fetcher: httpx.AsyncClient, pipeline: Pipeli
     """
     snap = state.snapshot()
     refreshed = 0
-    active_sub_changed = False
     for sub in snap.subscriptions:
         if sub.source.startswith(NODE_SCHEMES):
             continue  # inline node — nothing to re-fetch
         try:
-            servers = await fetch_and_parse(fetcher, sub.source)
+            servers = await fetch_and_parse(
+                fetcher, sub.source, refresh_vpn_on=state.snapshot().vpn_on
+            )
         except (FetchError, VlessParseError) as exc:
             logger.warning("auto-refresh %r failed: %s", sub.label, exc)
             continue
         if not servers:
             logger.warning("auto-refresh %r: no usable servers; keeping old list", sub.label)
             continue
-        # Read BEFORE the replace, and re-read rather than trust `snap`: each
-        # fetch above is real I/O, and over that span the user can pick a
-        # different server, so the outer snapshot would signal an apply for a
-        # subscription that is no longer active — a needless sing-box reload.
-        #
-        # Reading it *after* the replace looks equivalent and is not:
-        # `replace_subscription_servers` clears `active_server` (and vpn_on)
-        # when the provider has rotated the active node away, so the condition
-        # was never true in exactly the case that must signal. State then said
-        # "VPN off, no server" while sing-box kept running with the retired
-        # outbound still selected — every proxied destination black-holed,
-        # dashboard green, until the next state change or daemon restart.
-        #
-        # The `/refresh` route does NOT do this: it reads `was_active_here` from
-        # a snapshot taken before its own fetch and never re-reads. Its window is
-        # one fetch rather than a whole loop over every subscription, so it is
-        # narrower — but it is the same bug, and it is still open.
-        active = state.snapshot().active_server
-        was_active_here = active is not None and active.subscription_id == sub.id
-        await state.replace_subscription_servers(sub.id, servers)
+        try:
+            _, selected = await state.replace_subscription_servers(sub.id, servers, expected=sub)
+        except (KeyError, ValueError):
+            # A user removed the list or another refresh already replaced it.
+            continue
+        if selected:
+            pipeline.signal()
         refreshed += 1
-        if was_active_here:
-            active_sub_changed = True
-    if active_sub_changed:
-        await commit_and_signal(state, pipeline, _mark_applying)
     if refreshed:
         logger.info("auto-refreshed %d/%d subscription(s)", refreshed, len(snap.subscriptions))
     return refreshed

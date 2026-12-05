@@ -116,6 +116,9 @@ class FakeDeps:
             raise self.restart_raises
         return self.restart_results.pop(0) if self.restart_results else (True, "")
 
+    async def awaiting_configuration(self) -> bool:
+        return False
+
     async def active_reachable(self) -> bool | None:
         if self.active_reachable_raises:
             raise self.active_reachable_raises
@@ -671,15 +674,15 @@ async def test_failed_restart_with_vpn_off_is_not_reported_as_an_outage():
     assert deps.fault_reports == []
 
 
-async def test_unreachable_node_is_reported_after_the_debounce_and_cleared():
+async def test_blocked_node_is_reported_immediately_and_cleared():
     deps = FakeDeps()
     deps._active_reachable = False
     wd = Watchdog(deps)
     await wd._tick(0)
-    assert deps.fault_reports == []
+    assert deps.fault_reports == ["node_unreachable"]
     await wd._tick(0)
     await wd._tick(0)
-    assert deps.fault_reports == ["node_unreachable"] * 2
+    assert deps.fault_reports == ["node_unreachable"] * 3
     deps._active_reachable = True
     await wd._tick(0)
     assert "node_unreachable" in deps.fault_clears
@@ -704,9 +707,9 @@ async def test_unreachable_banner_comes_back_after_an_apply_wipes_it():
     wd = Watchdog(deps)
     for _ in range(4):
         await wd._tick(0)
-    # One report per failing tick from the second on; the real report_fault
+    # One report per failing tick; the real report_fault
     # makes the repeats free reads while the banner is up.
-    assert deps.fault_reports.count("node_unreachable") == 3
+    assert deps.fault_reports.count("node_unreachable") == 4
 
 
 @pytest.mark.parametrize(("capture", "process"), [(True, False), (False, True), (None, True)])

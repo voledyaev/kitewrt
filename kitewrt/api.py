@@ -754,18 +754,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     hub = Broadcaster()
     metrics_store = MetricsStore()
+    pipeline = ApplyPipeline(state, data_plane)
     watchdog = Watchdog(
         SingBoxWatchdogDeps(
             state,
             service,
             clash,
             capture_sink=metrics_store.set_capture,
+            retry_apply=pipeline.signal,
             diag_dir=diag_dir,
             config_path=sb_config,
         )
     )
-
-    pipeline = ApplyPipeline(state, data_plane)
 
     app.state.kitewrt_state = state
     app.state.kitewrt_pipeline = pipeline

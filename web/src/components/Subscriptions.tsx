@@ -253,7 +253,9 @@ function SubscriptionCard({ sub }: { sub: Subscription }) {
       // the quote and the question mark to the wrong end.
       title: `Delete "⁨${sub.label}⁩"?`,
       body: clears
-        ? "Deleting the selected server clears your selection and turns the router VPN off."
+        ? state?.vpn_on
+          ? "Deleting this subscription clears the selected server. LAN internet stays blocked until you select another server or turn the VPN off."
+          : "Deleting this subscription clears the selected server."
         : undefined,
       confirmLabel: "Delete",
     });

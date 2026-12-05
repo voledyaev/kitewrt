@@ -131,6 +131,8 @@ export function captureAgeMs(m: MetricsFrame, now = Date.now()): number | null {
  *  PROXY_DOWN_MIN_FRAMES. */
 export interface ProxyDownEvidence {
   since: number;
+  last: number;
+  sampleId?: number;
   frames: number;
 }
 
@@ -138,7 +140,7 @@ export interface ProxyDownEvidence {
 export interface FrameEvidence {
   /** The delivered frame, or `null` when none arrived at all (the WebSocket
    *  dropped). Those are not the same fact — see `trackProxyDown`. */
-  frame: { available: boolean; received_at?: number } | null;
+  frame: Pick<MetricsFrame, "available" | "received_at" | "sample_id" | "sample_age_s"> | null;
   vpnOn: boolean;
   applying: boolean;
   /** When `applying` last went true, or null while it is clear. */
@@ -172,26 +174,20 @@ export function trackProxyDown(
   ) {
     return null;
   }
-  // Count the frames, not just the seconds — see PROXY_DOWN_MIN_FRAMES.
-  return prev
-    ? { since: prev.since, frames: prev.frames + 1 }
-    : { since: frame.received_at ?? now, frames: 1 };
+  // A WS priming frame and repeated HTTP polls may reuse the same sample.
+  if ((frame.sample_age_s ?? 0) * 1000 > PROXY_DOWN_AFTER_MS) return null;
+  if (frame.sample_id != null && frame.sample_id === prev?.sampleId) return prev;
+  const sampledAt = (frame.received_at ?? now) - (frame.sample_age_s ?? 0) * 1000;
+  return {
+    since: prev?.since ?? sampledAt,
+    last: sampledAt,
+    sampleId: frame.sample_id,
+    frames: (prev?.frames ?? 0) + 1,
+  };
 }
 
-/** Has the dwell elapsed — both halves?
- *
- *  `latestFrameAt` is the arrival stamp of the newest delivered frame, not the
- *  wall clock: measuring between deliveries is what keeps a browser that lost
- *  the daemon from aging its way into an accusation. */
-export function proxyDownDwellElapsed(
-  ev: ProxyDownEvidence | null,
-  latestFrameAt: number,
-): boolean {
-  return (
-    ev != null &&
-    latestFrameAt - ev.since >= PROXY_DOWN_AFTER_MS &&
-    ev.frames >= PROXY_DOWN_MIN_FRAMES
-  );
+export function proxyDownDwellElapsed(ev: ProxyDownEvidence | null): boolean {
+  return ev != null && ev.last - ev.since >= PROXY_DOWN_AFTER_MS && ev.frames >= PROXY_DOWN_MIN_FRAMES;
 }
 
 export interface Facts {
@@ -200,6 +196,7 @@ export interface Facts {
   /** The latest apply or watchdog diagnostic reported an error. Capture removal
    *  alone does not confirm that all forwarding guards were released. */
   lastApplyFailed?: boolean;
+  serverError?: string;
   /** From `captureAgeMs`. */
   ageMs: number;
   /** The tunnel was asked for, but sing-box's control plane has not answered
@@ -209,7 +206,7 @@ export interface Facts {
   proxyDown: boolean;
 }
 
-export function health({ vpnOn, capture, ageMs, proxyDown, lastApplyFailed }: Facts): Health {
+export function health({ vpnOn, capture, ageMs, proxyDown, lastApplyFailed, serverError }: Facts): Health {
   // Fold staleness into the tri-state before anything else, so every consumer
   // gets it for free and no one can forget.
   const stale = capture != null && ageMs > STALE_AFTER_MS;
@@ -217,6 +214,26 @@ export function health({ vpnOn, capture, ageMs, proxyDown, lastApplyFailed }: Fa
 
   const lastReading = stale ? ` The last reading is ${Math.round(ageMs / 1000)}s old.` : "";
 
+  if (vpnOn && serverError === MISSING_SERVER_MSG) {
+    return {
+      level: "alarm",
+      code: "SERVER MISSING",
+      claim: "The selected server is missing.",
+      detail: "LAN internet is blocked. Refresh the subscription, select another server, or turn the VPN off.",
+      covered: false,
+      loud: true,
+    };
+  }
+  if (vpnOn && serverError === NODE_UNREACHABLE_MSG) {
+    return {
+      level: "alarm",
+      code: "LAN BLOCKED",
+      claim: "KiteWrt could not verify the selected server.",
+      detail: "LAN internet is blocked until a probe succeeds. Select another server or turn the VPN off for direct access.",
+      covered: false,
+      loud: true,
+    };
+  }
   if (vpnOn && cap === true && proxyDown) {
     return {
       level: "caution",
@@ -402,6 +419,8 @@ export const CAPTURE_LOST_MSG =
 /** Must match kitewrt.dataplane._SINGBOX_DOWN_MSG. */
 export const SINGBOX_DOWN_MSG =
   "KiteWrt could not restart sing-box. Turn VPN off to release the LAN.";
+
+export const MISSING_SERVER_MSG = "Selected server is missing; LAN internet is blocked";
 
 /** Must match kitewrt.dataplane._NODE_UNREACHABLE_MSG. */
 export const NODE_UNREACHABLE_MSG =

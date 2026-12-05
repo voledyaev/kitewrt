@@ -7,12 +7,18 @@ apply pipeline is a fake that just counts signals.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from kitewrt.fetch import FetchError
+from kitewrt.proxied import ProxiedFetcher
+from kitewrt.routes.subscriptions import refresh_subscription
 from kitewrt.state import ActiveServerRef, State
 from kitewrt.subscriptions import fetch_and_parse, refresh_all
+from kitewrt.vless import VlessParseError
 
 _VLESS = (
     "vless://11111111-1111-1111-1111-111111111111@de.example.com:443"
@@ -104,17 +110,7 @@ async def test_refresh_all_signals_only_when_active_sub_changes(tmp_path):
 
 
 async def test_refresh_all_signals_when_the_active_server_is_rotated_away(tmp_path):
-    """The case the signal exists for — and the one it used to miss.
-
-    When the provider drops the active node, `replace_subscription_servers`
-    clears `active_server` and forces `vpn_on` off. Deciding from a snapshot
-    taken *after* that write therefore never saw an active subscription, so no
-    apply was signalled: state said "VPN off, no server" while sing-box kept
-    running with the retired outbound still selected. Every proxied destination
-    black-holed, dashboard green, until the next state change or a daemon
-    restart. The test above does not catch it because the active server is
-    still present in the refreshed list.
-    """
+    """Keep the original intent until the provider restores the selected node."""
     state = State(tmp_path / "s.json")
     sub_id = await _seed_sub(state)
     srv_id = state.snapshot().subscriptions[0].servers[0].id
@@ -129,8 +125,13 @@ async def test_refresh_all_signals_when_the_active_server_is_rotated_away(tmp_pa
     async with _fetcher(lambda r: httpx.Response(200, content=_b64_sub(_VLESS2))) as f:
         await refresh_all(state, f, pipeline)
     snap = state.snapshot()
-    assert snap.active_server is None and snap.vpn_on is False
-    assert pipeline.signals == 1, "the apply worker was never told to stop sing-box"
+    assert snap.vpn_on and snap.applying and state.active_server() is None
+    assert snap.active_server == ActiveServerRef(subscription_id=sub_id, server_id=srv_id)
+    assert pipeline.signals == 1
+    async with _fetcher(lambda r: httpx.Response(200, content=_b64_sub(_VLESS))) as f:
+        await refresh_all(state, f, pipeline)
+    assert state.snapshot().vpn_on and state.active_server().id == srv_id
+    assert pipeline.signals == 2
 
 
 async def test_refresh_all_no_signal_when_no_active(tmp_path):
@@ -181,3 +182,74 @@ async def test_refresh_all_skips_inline_node_subs(tmp_path):
     async with _fetcher(handler) as f:
         n = await refresh_all(state, f, pipeline)
     assert n == 0 and not hit  # inline node never re-fetched
+
+
+async def test_manual_refresh_uses_selection_at_commit(tmp_path):
+    state = State(tmp_path / "state.json")
+    sub_id = await _seed_sub(state)
+    ref = ActiveServerRef(
+        subscription_id=sub_id, server_id=state.snapshot().subscriptions[0].servers[0].id
+    )
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def fetch(request):
+        entered.set()
+        await resume.wait()
+        return httpx.Response(200, content=_b64_sub(_VLESS2))
+
+    pipe = FakePipeline()
+    async with _fetcher(fetch) as client:
+        pending = asyncio.create_task(refresh_subscription(sub_id, state, client, pipe))
+        await asyncio.wait_for(entered.wait(), 1)
+
+        def select(d):
+            d.active_server = ref
+            d.vpn_on = True
+
+        await state.update(select)
+        resume.set()
+        await pending
+    assert state.snapshot().active_server == ref
+    assert state.snapshot().vpn_on and state.snapshot().applying and pipe.signals == 1
+
+
+@pytest.mark.parametrize(
+    "failure,scheme,blocked,direct_requests",
+    [
+        ("transport", "https", False, 1),
+        ("transport", "https", True, 0),
+        ("transport", "http", False, 0),
+        ("http", "https", False, 0),
+        ("parse", "https", False, 0),
+    ],
+)
+async def test_refresh_retries_only_transport_failures_over_validated_https(
+    monkeypatch, failure, scheme, blocked, direct_requests
+):
+    from kitewrt import fetch
+
+    validated = AsyncMock(return_value=blocked)
+    monkeypatch.setattr(fetch, "resolve_blocks_ssrf", validated)
+    hits = []
+
+    def via_proxy(req):
+        if failure == "transport":
+            raise httpx.ReadTimeout("upstream unavailable")
+        return httpx.Response(403 if failure == "http" else 200, content=b"")
+
+    def direct(req):
+        hits.append(req.url.host)
+        return httpx.Response(200, content=_b64_sub(_VLESS))
+
+    async with _fetcher(via_proxy) as proxy, _fetcher(direct) as plain:
+        client = ProxiedFetcher(proxy, plain)
+        try:
+            result = await fetch_and_parse(
+                client, scheme + "://sub.example/sub", refresh_vpn_on=True
+            )
+        except (FetchError, VlessParseError):
+            assert direct_requests == 0
+        else:
+            assert bool(result) == bool(direct_requests)
+        assert len(hits) == direct_requests
+        assert validated.await_count == int(failure == "transport" and scheme == "https")

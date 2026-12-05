@@ -16,12 +16,18 @@ import logging
 import re
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from kitewrt import divert
 from kitewrt.process import OutputLimitError, communicate, wait_process
 
 logger = logging.getLogger(__name__)
 _TABLE = "inet kitewrt_guard"
+_OUTAGE = "inet kitewrt_outage"
+_CONNTRACK = Path("/proc/net/nf_conntrack")
+_BOARD = Path("/tmp/sysinfo/board_name")
+_MTK_HNAT = Path("/sys/module/mtkhnat")
+_HNAT_DEBUG = Path("/sys/kernel/debug/hnat")
 
 
 async def _nft(*args: str, batch: str = "") -> bool:
@@ -115,11 +121,102 @@ async def hold() -> bool:
     return await ensure((), ())
 
 
+def _offloaded_families() -> set[str]:
+    """Only Linux flowtable entries; opaque vendor accelerators have no common API."""
+    families = set()
+    try:
+        with _CONNTRACK.open("rb") as entries:
+            for line in entries:
+                if b"[OFFLOAD]" in line or b"[HW_OFFLOAD]" in line:
+                    family = line.split(None, 1)[0]
+                    if family in (b"ipv4", b"ipv6"):
+                        families.add(family.decode())
+    except FileNotFoundError:
+        # Some kernels are built without the optional procfs view.
+        pass
+    return families
+
+
+def _evict_flint_bindings() -> None:
+    # GL's MT6000 driver bypasses netfilter without marking conntrack entries.
+    # After the deny rules are installed, evict active PPE banks. The next
+    # packets go through netfilter; router sockets and NAT mappings survive.
+    if not _MTK_HNAT.exists() or _BOARD.read_text().strip() != "glinet,gl-mt6000":
+        return
+    banks: set[str] = set()
+    with (_HNAT_DEBUG / "all_entry").open("rb") as entries:
+        for line in entries:
+            if b"|state=BIND|" in line or b"|state=FIN|" in line:
+                bank = re.search(rb"\|ppe=([0-9]+)\|", line)
+                if bank is None or bank[1] not in (b"0", b"1"):
+                    raise OSError("unrecognized Flint hardware flow table")
+                banks.add("3" if bank[1] == b"0" else "5")
+    for command in sorted(banks):
+        (_HNAT_DEBUG / "hnat_entry").write_text(f"{command} -1\n")
+
+
+async def block_lan() -> bool:
+    """Hold routed and intercepted LAN traffic while the router probes its node."""
+    # TPROXY marks packets at -150. Block before vendor DNS DNAT changes the
+    # port at -100. Local UI, DHCP and the router's own proxy probe stay usable.
+    batch = f"""add table {_OUTAGE}
+delete table {_OUTAGE}
+table {_OUTAGE} {{
+    chain prerouting {{
+        type filter hook prerouting priority -149; policy accept;
+        iifname "lo" return
+        meta mark {divert.TPROXY_MARK} drop
+        udp dport 53 drop
+        tcp dport 53 drop
+    }}
+    chain forward {{ type filter hook forward priority -10; policy drop; }}
+}}
+"""
+    if not await _nft("-f", "/proc/self/fd/0", batch=batch):
+        return False
+
+    # A previously accelerated flow can skip both hooks. Evict only marked
+    # offload entries after installing the guard; leave router TCP sessions
+    # and ordinary conntrack/NAT intact. A concurrent expiry is success.
+    try:
+        await asyncio.to_thread(_evict_flint_bindings)
+        for family in await asyncio.to_thread(_offloaded_families):
+            proc = await asyncio.create_subprocess_exec(
+                "conntrack",
+                "-D",
+                "-f",
+                family,
+                "--status",
+                "OFFLOAD",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await wait_process(proc, proc.wait(), 10)
+        if await asyncio.to_thread(_offloaded_families):
+            logger.error("kernel flow offload entries remain behind the outage guard")
+            return False
+    except (OSError, asyncio.TimeoutError):
+        logger.exception("could not check or remove accelerated forwarding entries")
+        return False
+    return True
+
+
+def _delete(table: str) -> str:
+    # add is idempotent; avoid treating a failed list as proof of absence.
+    return f"add table {table}\ndelete table {table}\n"
+
+
+async def unblock_lan() -> bool:
+    return await _nft("-f", "/proc/self/fd/0", batch=_delete(_OUTAGE))
+
+
 async def release() -> bool:
-    # 'add' is idempotent on existing tables. The combined transaction also
-    # succeeds on repeated Off without confusing an unreadable ruleset with Off.
-    return await _nft("-f", "/proc/self/fd/0", batch=f"add table {_TABLE}\ndelete table {_TABLE}\n")
+    return await _nft("-f", "/proc/self/fd/0", batch=_delete(_TABLE) + _delete(_OUTAGE))
+
+
+async def _boot() -> bool:
+    return await block_lan() and await hold()
 
 
 if __name__ == "__main__":
-    sys.exit(0 if asyncio.run(hold()) else 1)
+    sys.exit(0 if asyncio.run(_boot()) else 1)

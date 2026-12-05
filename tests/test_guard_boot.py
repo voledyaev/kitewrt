@@ -43,10 +43,10 @@ def test_release_only_deletes_canonical_owned_legacy_guard(tmp_path):
         f'echo "iptables $*" >> {rig.log}\n'
         'case "$*" in\n'
         '*"-S FORWARD"*)\n'
-        "echo '-A FORWARD -o eth9 -m comment --comment kitewrt-killswitch -j DROP'\n"
+        f"[ -e {tmp_path}/removed ] || echo '-A FORWARD -o eth9 -m comment --comment kitewrt-killswitch -j DROP'\n"
         "echo '-A FORWARD -o eth8 -m comment --comment vendor-policy -j DROP'\n"
         "echo '-A FORWARD -o eth7 -m comment --comment kitewrt-killswitch -j ACCEPT'\n"
-        ";; esac",
+        f';; *"-D FORWARD -o eth9 "*) touch {tmp_path}/removed;; esac',
     )
     subprocess.run(["sh", str(GUARD), "--release"], env=rig.env, check=True, timeout=5)
     calls = rig.log.read_text()

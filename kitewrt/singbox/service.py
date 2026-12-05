@@ -114,6 +114,7 @@ class SingBoxService:
         # Off by default so unit tests (fake init script) never touch real
         # iptables; production enables it in the lifespan.
         self.capture_enabled = capture_enabled
+        self.config_ready = False
         # The previous daemon may have died after stop but before guard release.
         # Boot and each failed/cancelled Off keep cleanup pending until success.
         self.off_cleanup_pending = capture_enabled
@@ -228,6 +229,11 @@ class SingBoxService:
             return True, ""
         async with self.op_lock():
             self.off_cleanup_pending = True
+            self.config_ready = False
+            if not await egress_guard.block_lan():
+                await killswitch.prepare_boot()
+                await killswitch.prepare_reload(divert.TPROXY_MARK)
+                return False, "could not block LAN before applying VPN settings"
             if not await egress_guard.hold():
                 await killswitch.prepare_boot()
                 return False, "could not establish firewall-independent VPN protection"
@@ -283,11 +289,13 @@ class SingBoxService:
                 if not await egress_guard.release():
                     return False, "could not release VPN forwarding and DNS policies"
                 if may_release is not None and not may_release():
+                    await egress_guard.block_lan()
                     await egress_guard.hold()
                     return False, "VPN intent changed during forwarding policy release"
                 if protected and not await killswitch.sweep():
                     return False, "could not release direct fallback protection"
                 if may_release is not None and not may_release():
+                    await egress_guard.block_lan()
                     await egress_guard.hold()
                     await killswitch.prepare_boot()
                     return False, "VPN intent changed during fallback cleanup; protection restored"

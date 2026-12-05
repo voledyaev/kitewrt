@@ -46,6 +46,7 @@ class MetricsStore:
 
     def __init__(self) -> None:
         self._latest: dict[str, Any] | None = None
+        self._sampled_at = 0.0
         self._history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
         # Previous totals + monotonic timestamp, for delta calc. None on
         # first tick (we just record the totals; the first published frame
@@ -129,8 +130,7 @@ class MetricsStore:
             "up_rate": up_rate,
             "history": list(self._history),
         }
-        self._latest = frame
-        return frame
+        return self._publish(frame)
 
     def mark_unavailable(self, system: dict[str, Any] | None = None) -> dict[str, Any]:
         """Record an `available: False` frame (e.g. VPN off, Clash
@@ -164,6 +164,11 @@ class MetricsStore:
             **system,
             "history": list(self._history),
         }
+        return self._publish(frame)
+
+    def _publish(self, frame: dict[str, Any]) -> dict[str, Any]:
+        self._sampled_at = time.monotonic()
+        frame.update(sample_id=self._sampled_at, sample_age_s=0.0)
         self._latest = frame
         return frame
 
@@ -185,4 +190,11 @@ class MetricsStore:
         `update` / `mark_unavailable`), or None if nothing has been pushed
         yet (VPN never turned on this session). Cheap to call — caller
         will wrap it in a WS message and send."""
-        return self._latest
+        if self._latest is None:
+            return None
+        return {
+            **self._latest,
+            "sample_age_s": max(0.0, time.monotonic() - self._sampled_at),
+            "capture": self._capture,
+            "capture_age_s": self._capture_age_s(),
+        }
