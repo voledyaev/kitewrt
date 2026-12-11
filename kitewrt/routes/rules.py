@@ -97,6 +97,23 @@ async def _install(
     except FetchError as exc:
         raise HTTPException(502, str(exc)) from exc
 
+    return await install_rules_content(
+        raw, url, outbound, state, pipeline, parse_rules, expected=expected
+    )
+
+
+async def install_rules_content(
+    raw: bytes,
+    url: str,
+    outbound: RuleSetOutbound | None,
+    state: State,
+    pipeline: PipelineLike,
+    parse_rules: RulesParser,
+    *,
+    expected: Data | None = None,
+    binary: str | None = None,
+) -> dict[str, Any]:
+    """Publish a validated revision, shared by manual and scheduled refreshes."""
     directory = rulesets.ruleset_dir(state.directory)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
@@ -104,7 +121,7 @@ async def _install(
         candidate: Path | None = None
         try:
             if outbound:
-                binary = shutil.which("sing-box") or SINGBOX_BIN
+                binary = binary or shutil.which("sing-box") or SINGBOX_BIN
                 rs = {
                     "type": "remote",
                     "tag": f"kitewrt-import-{uuid.uuid4().hex}",
@@ -114,7 +131,9 @@ async def _install(
                 # Validate the exact bytes that will be installed. The active cache
                 # is untouched until the complete derived configuration passes too.
                 try:
-                    candidate, kind = await rulesets.stage_standalone(staged, raw, rs, binary)
+                    candidate, kind = await rulesets.stage_standalone(
+                        staged, raw, rs, binary, outbound=outbound
+                    )
                 except ValueError as exc:
                     raise RulesParseError(str(exc)) from exc
                 document = {
@@ -142,6 +161,11 @@ async def _install(
                 target = directory / candidate.name
                 os.replace(candidate, target)
                 os.replace(rulesets.kind_path(candidate), rulesets.kind_path(target))
+                fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             d.rules_url = url
             d.rule_set_outbound = outbound
             d.rules_fetched_at = now_iso()

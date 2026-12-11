@@ -985,6 +985,49 @@ async def test_standalone_failed_refresh_keeps_same_url_cache(setup, monkeypatch
     )
 
 
+async def test_standalone_scheduled_change_switches_data_and_policy_together(setup, monkeypatch):
+    from kitewrt.api import _ruleset_refresh_pump
+
+    client, state, _, routes = setup
+    url = "https://rules.test/auto"
+    old_body = b'{"version":1,"rules":[{"domain":"example.test"}]}'
+    new_body = b'{"version":1,"rules":[{"ip_cidr":"203.0.113.0/24"}]}'
+    routes.add(url, httpx.Response(200, content=old_body))
+
+    async def accept(*args, **kwargs):
+        return True, "", None
+
+    monkeypatch.setattr(rulesets, "_sing_box_accepts", accept)
+    assert (
+        await client.post("/api/rules-url", json={"url": url, "rule_set_outbound": "proxy"})
+    ).is_success
+    directory = rulesets.ruleset_dir(state.directory)
+    old = rulesets.local_path(directory, state.snapshot().rule_sets[0])
+    monkeypatch.setattr(rulesets, "needs_download", lambda _: True)
+    applied = asyncio.Event()
+
+    class Pipeline:
+        signal = applied.set
+
+    async def download(requested_url, _):
+        assert requested_url == url
+        return new_body
+
+    worker = asyncio.create_task(
+        _ruleset_refresh_pump(state, Pipeline(), directory, download, asyncio.Event())
+    )
+    try:
+        await asyncio.wait_for(applied.wait(), timeout=3)
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+    snap = state.snapshot()
+    new = rulesets.local_path(directory, snap.rule_sets[0])
+    assert old != new and old.read_bytes() == old_body and new.read_bytes() == new_body
+    assert snap.rules == rulesets.standalone_rules("proxy", snap.rule_sets[0]["tag"], "ip")
+
+
 # --- applying flag --------------------------------------------------------
 
 

@@ -57,6 +57,7 @@ from kitewrt.routes import (
     ws,
 )
 from kitewrt.routes.metrics import build_metrics_summary
+from kitewrt.rules import parse_singbox_rules
 from kitewrt.schemas import state_payload
 from kitewrt.security import is_local_host
 from kitewrt.singbox.clash import ClashClient, ClashError
@@ -420,11 +421,39 @@ async def _ruleset_refresh_pump(
     while True:
         try:
             kick.clear()
-            sets = state.snapshot().rule_sets
-            kinds_before = rulesets.kinds(sets, directory)
-            results = await rulesets.refresh(sets, directory, download, sing_box_bin=sing_box_bin)
-            if rulesets.kinds(sets, directory) != kinds_before:
-                await commit_and_signal(state, pipeline, lambda d: setattr(d, "applying", True))
+            snap = state.snapshot()
+            sets = snap.rule_sets
+            if snap.rule_set_outbound and len(sets) == 1:
+                rs = sets[0]
+                path = rulesets.local_path(directory, rs)
+                results = {}
+                if rulesets.needs_download(path) or not rulesets.kinds(sets, directory):
+                    body = await download(snap.rules_url, False)
+                    if (
+                        rulesets.kinds(sets, directory)
+                        and await asyncio.to_thread(path.read_bytes) == body
+                    ):
+                        os.utime(path)
+                    else:
+                        # sing-box watches local set files. Switch data and derived DNS
+                        # policy together, even across a domain-only → mixed update.
+                        await rules.install_rules_content(
+                            body,
+                            snap.rules_url,
+                            snap.rule_set_outbound,
+                            state,
+                            pipeline,
+                            parse_singbox_rules,
+                            expected=snap,
+                            binary=sing_box_bin,
+                        )
+            else:
+                kinds_before = rulesets.kinds(sets, directory)
+                results = await rulesets.refresh(
+                    sets, directory, download, sing_box_bin=sing_box_bin
+                )
+                if rulesets.kinds(sets, directory) != kinds_before:
+                    await commit_and_signal(state, pipeline, lambda d: setattr(d, "applying", True))
             # Fresh snapshot for the prune: the list may have changed while we
             # were downloading.
             rulesets.prune(

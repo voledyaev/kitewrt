@@ -341,3 +341,18 @@ async def test_standalone_binary_and_malformed_source_against_native_binary(tmp_
         await rulesets.stage_standalone(
             tmp_path, b'{"version":1,"rules":[{"unknown_field":true}]}', SRC, binary
         )
+
+
+async def test_standalone_direct_set_keeps_ipv4_coverage_guard(tmp_path, monkeypatch):
+    async def accept(*args, **kwargs):
+        return True, "", None
+
+    monkeypatch.setattr(rulesets, "_sing_box_accepts", accept)
+    with pytest.raises(ValueError, match="IPv4"):
+        await rulesets.stage_standalone(
+            tmp_path,
+            b'{"version":1,"rules":[{"ip_cidr":"0.0.0.0/0"}]}',
+            SRC,
+            "sing-box",
+            outbound="direct",
+        )

@@ -42,6 +42,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kitewrt.process import OutputLimitError, communicate, wait_process
+from kitewrt.rules import _check_direct_ip_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +168,7 @@ def kinds(rule_sets: Sequence[dict[str, Any]], directory: str | Path | None) -> 
                 out[tag] = classify(doc.get("rules") or [])
         elif _is_remote(rs) and directory is not None:
             path = local_path(directory, rs)
-            if is_placeholder(path):
+            if not path.is_file() or is_placeholder(path):
                 continue
             kind = _read_kind(path)
             if kind is not None:
@@ -181,6 +182,8 @@ def _placeholder(rule_set: dict[str, Any]) -> bytes:
 
 def is_placeholder(path: Path) -> bool:
     try:
+        if path.stat().st_size not in (len(EMPTY_SRS), len(EMPTY_SOURCE)):
+            return False
         data = path.read_bytes()
     except OSError:
         return False
@@ -302,13 +305,24 @@ async def _validate(
 
 
 async def stage_standalone(
-    directory: Path, data: bytes, rule_set: dict[str, Any], binary: str
+    directory: Path,
+    data: bytes,
+    rule_set: dict[str, Any],
+    binary: str,
+    *,
+    outbound: str | None = None,
 ) -> tuple[Path, str]:
     path = local_path(directory, rule_set)
-    await asyncio.to_thread(path.write_bytes, data)
+    await asyncio.to_thread(_atomic_write, path, data)
     ok, reason, native = await _validate(path, rule_set, binary)
     if not ok or native is None:
         raise ValueError(f"invalid standalone rule-set: {reason}")
+    if outbound == "direct":
+        await asyncio.to_thread(
+            _check_direct_ip_coverage,
+            [{"rule_set": rule_set["tag"], "outbound": "direct"}],
+            [{"type": "inline", "tag": rule_set["tag"], "rules": native}],
+        )
     kind = await asyncio.to_thread(classify, native)
     _atomic_write(kind_path(path), f"v2:{kind}".encode())
     return path, kind
