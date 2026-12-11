@@ -178,7 +178,7 @@ def parse_singbox_rules(raw: bytes | str) -> dict[str, Any]:
             "and then refuse to start"
         )
 
-    bypass = _extract_bypass_address(top)
+    bypass = _extract_bypass_address(top, rules)
 
     return {"rules": rules, "rule_set": rule_sets, "bypass_address": bypass}
 
@@ -280,7 +280,7 @@ def revalidate_persisted(
     return surviving, kept_sets, kept_bypass, dropped
 
 
-def _extract_bypass_address(top: Any) -> list[str]:
+def _extract_bypass_address(top: Any, rules: list[dict[str, Any]]) -> list[str]:
     """Optional `bypass_address`: IPv4 CIDRs that never enter the proxy at all.
 
     This is the only knob that keeps traffic on the router's *hardware* fast
@@ -314,6 +314,13 @@ def _extract_bypass_address(top: Any) -> list[str]:
             raw = top["bypass_address"]
     if raw is None:
         return []
+    if raw == "first_direct_ip_rule":
+        first = rules[0]
+        if set(first) != {"ip_cidr", "outbound"} or first["outbound"] != "direct":
+            raise RulesParseError(
+                "bypass_address requires a first rule with only ip_cidr and outbound direct"
+            )
+        raw = first["ip_cidr"]
     return validate_bypass_list(raw)
 
 

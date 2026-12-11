@@ -331,6 +331,14 @@ networks are returned to normal forwarding before the capture ever sees them:
 }
 ```
 
+When the same networks must also route directly in sing-box, set
+`"bypass_address": "first_direct_ip_rule"` and put
+`{"ip_cidr": ["203.0.113.0/24"], "outbound": "direct"}` first in `rules`.
+The importer validates the CIDRs for kernel bypass and keeps the original
+rule for traffic that reaches sing-box. The rule must contain only these
+two fields so that kernel bypass honors routing order and applies to all
+ports and protocols. Older importers require the explicit array form.
+
 Accepted at the top level or inside `route`. IPv4 CIDRs only — the capture is
 IPv4-only, so a v6 entry is rejected rather than silently ignored. Host bits
 are normalised (`10.0.0.1/8` → `10.0.0.0/8`), duplicates dropped, and

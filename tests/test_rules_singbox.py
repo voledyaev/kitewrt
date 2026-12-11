@@ -369,6 +369,27 @@ def test_bypass_top_level_and_inside_route():
     assert parse_singbox_rules(doc)["bypass_address"] == ["203.0.113.0/24"]
 
 
+def test_bypass_reuses_first_direct_ip_rule():
+    rule = {"ip_cidr": ["203.0.113.1/24"], "outbound": "direct"}
+    result = parse_singbox_rules(_doc(rules=[rule], bypass_address="first_direct_ip_rule"))
+    assert result["rules"] == [rule]
+    assert result["bypass_address"] == ["203.0.113.0/24"]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"ip_cidr": ["203.0.113.0/24"], "outbound": "proxy"},
+        {"ip_cidr": ["203.0.113.0/24"], "outbound": "direct", "port": 443},
+        {"ip_cidr": ["198.18.0.0/16"], "outbound": "direct"},
+    ],
+)
+def test_referenced_bypass_respects_rule_order_conditions_and_address_validation(first):
+    later = {"ip_cidr": ["203.0.113.0/24"], "outbound": "direct"}
+    with pytest.raises(RulesParseError, match="bypass_address"):
+        parse_singbox_rules(_doc(rules=[first, later], bypass_address="first_direct_ip_rule"))
+
+
 def test_bypass_normalises_host_bits_and_dedupes():
     """Hand-written and generated lists routinely carry host bits; rejecting
     them would be pedantry, and keeping both spellings would double the set."""
