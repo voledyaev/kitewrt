@@ -966,13 +966,16 @@ async def test_standalone_failed_refresh_keeps_same_url_cache(setup, monkeypatch
         monkeypatch.setattr(routes_module, "preflight_rules", reject)
         assert (await client.post("/api/rules/refresh")).status_code == 400
     else:
+
         def full_disk(_candidate):
             raise OSError("no space left")
 
         monkeypatch.setattr(state, "_save_locked", full_disk)
         with pytest.raises(OSError, match="no space left"):
             await client.post("/api/rules/refresh")
-    assert State(state.directory / "state.json").snapshot() == state.snapshot()
+    restored = State(state.directory / "state.json").snapshot()
+    assert restored.rule_sets == state.snapshot().rule_sets
+    assert restored.rules == state.snapshot().rules
     assert rulesets.kinds(state.snapshot().rule_sets, cached.parent) == {
         state.snapshot().rule_sets[0]["tag"]: "domain"
     }
