@@ -103,9 +103,16 @@ def test_every_accepted_rule_key_is_documented():
     documenting one that is not accepted is worse, because the reader writes it
     and the fetch fails.
     """
-    from kitewrt.rules import _ALLOWED_RULE_KEYS, _ALLOWED_RULE_SET_KEYS
+    from kitewrt.rules import (
+        _ACTION_FIELDS,
+        _ALLOWED_RULE_SET_KEYS,
+        _HEADLESS_FIELDS,
+        _MATCH_FIELDS,
+    )
 
     doc = (pathlib.Path(__file__).resolve().parent.parent / "docs" / "rules-format.md").read_text()
-    accepted = _ALLOWED_RULE_KEYS | _ALLOWED_RULE_SET_KEYS
+    accepted = _MATCH_FIELDS.union(
+        _HEADLESS_FIELDS, _ALLOWED_RULE_SET_KEYS, *_ACTION_FIELDS.values()
+    )
     undocumented = sorted(k for k in accepted if f'"{k}"' not in doc and f"`{k}`" not in doc)
     assert not undocumented, f"accepted but undocumented: {undocumented}"

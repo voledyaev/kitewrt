@@ -323,7 +323,16 @@ def test_a_nested_object_cannot_smuggle_a_key_past_the_flat_check():
 def test_every_matcher_the_validator_accepts_survives_the_whitelist(field):
     """The whitelist is derived from `_MATCH_FIELDS`; if the two ever drift, a
     field this validator counts as a matcher would be rejected as unknown."""
-    doc: dict = {"rules": [{field: ["x"], "outbound": "direct"}]}
+    value = (
+        {"wifi": ["192.0.2.0/24"]}
+        if field in ("interface_address", "network_interface_address")
+        else ["x"]
+    )
+    if field == "ip_version":
+        value = 4
+    if field == "inbound":
+        value = ["tproxy-in"]
+    doc: dict = {"rules": [{field: value, "outbound": "direct"}]}
     if field == "rule_set":
         # ...and a rule_set reference now has to resolve, or the parser refuses
         # it before the whitelist is even the question.
@@ -331,7 +340,7 @@ def test_every_matcher_the_validator_accepts_survives_the_whitelist(field):
             {"tag": "x", "type": "remote", "format": "binary", "url": "https://example.com/x.srs"}
         ]
     out = parse_singbox_rules(json.dumps(doc))
-    assert out["rules"][0][field] == ["x"]
+    assert out["rules"][0][field] == value
 
 
 # --- bypass_address ---------------------------------------------------------
@@ -868,3 +877,67 @@ def test_a_local_rule_set_inside_that_directory_still_parses():
         }
     )
     assert parse_singbox_rules(doc)["rule_set"][0]["path"] == "/etc/sing-box/geo.srs"
+
+
+def test_native_route_rules_keep_logical_children_inline_sets_and_action_options():
+    sets = [{"tag": "sites", "type": "inline", "rules": [{"domain_suffix": ["example"]}]}]
+    rules = [
+        {
+            "type": "logical",
+            "mode": "and",
+            "rules": [
+                {"rule_set": "sites"},
+                {
+                    "type": "logical",
+                    "mode": "or",
+                    "invert": True,
+                    "rules": [{"domain": "x.example"}, {"domain": "y.example"}],
+                },
+            ],
+            "outbound": "select",
+        },
+        {
+            "type": "default",
+            "source_port_range": ["1000:2000"],
+            "ip_version": 4,
+            "action": "reject",
+            "method": "drop",
+        },
+        {"action": "sniff", "sniffer": ["tls", "http"], "timeout": "300ms"},
+    ]
+    doc = parse_singbox_rules(json.dumps({"rules": rules, "rule_set": sets}))
+    assert doc["rules"] == rules and doc["rule_set"] == sets
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        {"outbound": "direct", "domain": "example.test"},
+        {"domain": "a", "override_port": 99},
+        {"type": "logical", "mode": "and", "rules": []},
+    ],
+)
+def test_native_nested_rules_are_match_only(child):
+    rule = {"type": "logical", "mode": "and", "rules": [child], "outbound": "proxy"}
+    with pytest.raises(RulesParseError):
+        parse_singbox_rules(_doc(rules=[rule]))
+
+
+def test_native_logical_refs_and_direct_coverage_checked_on_import_and_restore():
+    from kitewrt.rules import revalidate_persisted
+
+    rule = {"type": "logical", "mode": "or", "rules": [{"rule_set": "list"}], "outbound": "direct"}
+    sets = [{"type": "inline", "tag": "list", "rules": [{"ip_cidr": "0.0.0.0/0"}]}]
+    with pytest.raises(RulesParseError, match="does not define"):
+        parse_singbox_rules(_doc(rules=[rule]))
+    with pytest.raises(RulesParseError, match="IPv4 address space"):
+        parse_singbox_rules(_doc(rules=[rule], rule_set=sets))
+    surviving, _, _, dropped = revalidate_persisted([rule], sets)
+    assert not surviving and dropped
+
+
+def test_native_resolve_uses_configured_dns_tags_only():
+    rule = {"action": "resolve", "server": "dns-proxy", "strategy": "ipv4_only", "timeout": "1s"}
+    assert parse_singbox_rules(_doc(rules=[rule]))["rules"] == [rule]
+    with pytest.raises(RulesParseError, match="resolver"):
+        parse_singbox_rules(_doc(rules=[{**rule, "server": "unknown"}]))

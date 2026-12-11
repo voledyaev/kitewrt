@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import json
 import pkgutil
 from pathlib import Path
 
 import httpx
 import kitewrt.routes
 import pytest
+from kitewrt import rulesets
 from kitewrt.api import create_app
 from kitewrt.routes.exit_ip import parse_trace
 from kitewrt.state import DEFAULT_DOH_URL, Data, State
@@ -898,6 +900,86 @@ async def test_rules_refresh_requires_existing_url(setup):
     client, *_ = setup
     r = await client.post("/api/rules/refresh")
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("outbound", ["direct", "proxy", "block"])
+async def test_standalone_selection_refresh_and_last_good(setup, monkeypatch, outbound):
+    client, state, _, routes = setup
+    url = "https://rules.test/domains"
+    doc = {"version": 1, "rules": [{"domain_suffix": ["example.test"]}]}
+    routes.add(url, httpx.Response(200, json=doc))
+
+    async def accept_source(path, binary, *, source=False):
+        assert source and binary
+        return True, "", None
+
+    monkeypatch.setattr(rulesets, "_sing_box_accepts", accept_source)
+    r = await client.post("/api/rules-url", json={"url": url, "rule_set_outbound": outbound})
+    assert r.status_code == 200 and r.json()["rule_set_outbound"] == outbound
+    snap = state.snapshot()
+    assert snap.rules == rulesets.standalone_rules(outbound, snap.rule_sets[0]["tag"], "domain")
+    directory = rulesets.ruleset_dir(state.directory)
+    cache = rulesets.local_path(directory, snap.rule_sets[0])
+    assert json.loads(cache.read_bytes()) == doc
+    assert rulesets.kinds(snap.rule_sets, directory) == {snap.rule_sets[0]["tag"]: "domain"}
+    assert State(state.directory / "state.json").snapshot().rule_set_outbound == outbound
+    backup = (await client.get("/api/backup")).json()
+    assert backup["state"]["rule_set_outbound"] == outbound
+
+    routes.add(url, httpx.Response(200, content=b"upstream error"))
+    assert (await client.post("/api/rules/refresh")).status_code == 400
+    assert json.loads(cache.read_bytes()) == doc
+    assert state.snapshot() == snap
+    assert (await client.post("/api/rules-url", json={"url": None})).json()[
+        "rule_set_outbound"
+    ] is None
+    assert (await client.post("/api/backup", json=backup)).json()["rule_set_outbound"] == outbound
+
+
+@pytest.mark.parametrize("failure", ["preflight", "persist"])
+async def test_standalone_failed_refresh_keeps_same_url_cache(setup, monkeypatch, failure):
+    from kitewrt.routes import rules as routes_module
+
+    client, state, _, routes = setup
+    url = "https://rules.test/set"
+    routes.add(url, httpx.Response(200, json={"version": 1, "rules": [{"domain": "one.test"}]}))
+
+    async def accepted(*args, **kwargs):
+        return True, "", None
+
+    monkeypatch.setattr(rulesets, "_sing_box_accepts", accepted)
+    assert (
+        await client.post("/api/rules-url", json={"url": url, "rule_set_outbound": "proxy"})
+    ).is_success
+    cached = rulesets.local_path(
+        rulesets.ruleset_dir(state.directory), state.snapshot().rule_sets[0]
+    )
+    before = cached.read_bytes()
+    routes.add(
+        url, httpx.Response(200, json={"version": 1, "rules": [{"ip_cidr": "203.0.113.0/24"}]})
+    )
+
+    async def reject(*args, **kwargs):
+        raise routes_module.RulesParseError("candidate rejected")
+
+    if failure == "preflight":
+        monkeypatch.setattr(routes_module, "preflight_rules", reject)
+        assert (await client.post("/api/rules/refresh")).status_code == 400
+    else:
+        def full_disk(_candidate):
+            raise OSError("no space left")
+
+        monkeypatch.setattr(state, "_save_locked", full_disk)
+        with pytest.raises(OSError, match="no space left"):
+            await client.post("/api/rules/refresh")
+    assert State(state.directory / "state.json").snapshot() == state.snapshot()
+    assert rulesets.kinds(state.snapshot().rule_sets, cached.parent) == {
+        state.snapshot().rule_sets[0]["tag"]: "domain"
+    }
+    assert cached.read_bytes() == before
+    assert state.snapshot().rules == rulesets.standalone_rules(
+        "proxy", state.snapshot().rule_sets[0]["tag"], "domain"
+    )
 
 
 # --- applying flag --------------------------------------------------------

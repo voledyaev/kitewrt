@@ -42,12 +42,15 @@ export interface PingResult {
   at: string;
 }
 
+export type RuleSetOutbound = "proxy" | "direct" | "block";
+
 export interface AppState {
   version: number;
   subscriptions: Subscription[];
   active_server: ActiveServerRef | null;
   vpn_on: boolean;
   rules_url: string;
+  rule_set_outbound?: RuleSetOutbound | null;
   rules_fetched_at: string;
   // Counts, not the lists. A country-sized rules document put 8640 CIDRs
   // (147 KB) and its domain lists (489 KB at 20000 entries) into every poll

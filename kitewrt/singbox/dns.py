@@ -107,8 +107,9 @@ def _dns_rules_from_routes(
     qualifiers cannot be evaluated faithfully at lookup time: dropping them
     broadens the rule. Resolve its name scope over the proxy instead, including
     non-address queries, before considering later rules. An unknown/mixed
-    rule-set or an inverted matcher has no safe name scope, so later direct
-    rules are not projected at all. Earlier complete name decisions still win.
+    rule-set or a logical expression mixing names and connection metadata has
+    no safe name scope. Pure domain expressions preserve their Boolean
+    structure, and earlier complete decisions still win.
 
     Destination-IP-only direct rules remain absent: their lookup must precede
     the address match. Unmatched queries use fake-IP/DoH through the proxy.
@@ -116,11 +117,31 @@ def _dns_rules_from_routes(
     rules = user_rules if user_rules else default_route_rules()
     out: list[dict[str, Any]] = []
 
+    def pure_matcher(rule: dict[str, Any]) -> dict[str, Any] | None:
+        match = {k: v for k, v in rule.items() if k not in ("action", "outbound")}
+        if match.get("type") == "logical":
+            children = [pure_matcher(child) for child in match["rules"]]
+            if any(child is None for child in children):
+                return None
+            return {**match, "rules": children}
+        if set(match) - {*_DOMAIN_MATCH_KEYS, "invert", "type"}:
+            return None
+        tags = match.get("rule_set", [])
+        if any(
+            tag not in (dns_rule_sets or set())
+            for tag in ([tags] if isinstance(tags, str) else tags)
+        ):
+            return None
+        return match
+
     def proxy(matcher: dict[str, Any]) -> None:
-        # A fake-IP server cannot answer HTTPS/SVCB/TXT. Keep the same ordered
-        # proxy decision for those queries too, rather than falling through to
-        # a later broad direct rule.
-        out.append({**matcher, "query_type": ["A", "AAAA"], "server": DNS_FAKE})
+        addr = {"query_type": ["A", "AAAA"]}
+        if matcher.get("type") == "logical" or matcher.get("invert"):
+            # Scope query type independently of the entire predicate, including its inversion.
+            address_match = {"type": "logical", "mode": "and", "rules": [matcher, addr]}
+        else:
+            address_match = {**matcher, **addr}
+        out.append({**address_match, "server": DNS_FAKE})
         out.append({**matcher, "server": DNS_PROXY})
 
     for rule in rules:
@@ -131,6 +152,15 @@ def _dns_rules_from_routes(
             server = DNS_FAKE
         else:
             continue  # block / annotation — no direct lookup decision
+        if rule.get("type") == "logical" or rule.get("invert"):
+            projected = pure_matcher(rule)
+            if projected is None:
+                break
+            if server == DNS_FAKE:
+                proxy(projected)
+            else:
+                out.append({**projected, "server": server})
+            continue
         matcher = {k: rule[k] for k in _DOMAIN_MATCH_KEYS if k in rule}
         if "rule_set" in matcher:
             tags = matcher["rule_set"]
@@ -140,12 +170,7 @@ def _dns_rules_from_routes(
                 # rule, while keeping just known members can miss earlier
                 # proxy decisions. The conservative remainder is proxy DNS.
                 break
-        if "invert" in rule:
-            # Inverting only the projected name fields changes the predicate.
-            # This is defensive for direct builder callers; validated user
-            # route documents currently reject invert.
-            break
-        qualifiers = set(rule) - {*_DOMAIN_MATCH_KEYS, "outbound", "action"}
+        qualifiers = set(rule) - {*_DOMAIN_MATCH_KEYS, "outbound", "action", "type", "invert"}
         if not matcher:
             # A proxy choice without a name constraint can cover arbitrary
             # lookups. Do not let a later direct rule override it in DNS.

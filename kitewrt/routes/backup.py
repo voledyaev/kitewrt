@@ -36,6 +36,7 @@ from kitewrt.state import (
     Data,
     DnsState,
     ResolvedEndpoint,
+    RuleSetOutbound,
     State,
     Subscription,
     now_iso,
@@ -53,6 +54,7 @@ class BackupState(BaseModel):
     subscriptions: list[Subscription] = Field(default_factory=list)
     active_server: ActiveServerRef | None = None
     rules_url: str = ""
+    rule_set_outbound: RuleSetOutbound | None = None
     rules_fetched_at: str = ""
     rules: list[dict[str, Any]] = Field(default_factory=list)
     rule_sets: list[dict[str, Any]] = Field(default_factory=list)

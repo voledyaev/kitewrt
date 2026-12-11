@@ -16,7 +16,7 @@ import secrets
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError
@@ -160,6 +160,9 @@ class DnsState(BaseModel):
     direct_dns: str = DEFAULT_DIRECT_DNS
 
 
+RuleSetOutbound = Literal["proxy", "direct", "block"]
+
+
 class Data(BaseModel):
     """On-disk schema. Also what snapshot() returns to callers."""
 
@@ -168,6 +171,7 @@ class Data(BaseModel):
     active_server: ActiveServerRef | None = None
     vpn_on: bool = False
     rules_url: str = ""
+    rule_set_outbound: RuleSetOutbound | None = None
     rules_fetched_at: str = ""
     rules: list[dict[str, Any]] = Field(default_factory=list)
     # Rule-set definitions referenced by `rules` (typically type: remote, which
@@ -266,6 +270,10 @@ class State:
 
     def add_listener(self, cb: Callable[[Data], None]) -> None:
         self._listeners.append(cb)
+
+    @property
+    def directory(self) -> Path:
+        return self._path.parent
 
     def _load(self) -> Data:
         """Load from disk, migrating an older schema forward where safe and

@@ -85,7 +85,13 @@ def local_path(directory: str | Path, rule_set: dict[str, Any]) -> Path:
     """Where a remote rule-set lives locally. Keyed on the URL (not the tag), so
     two rules documents naming the same data share one file, and a changed URL
     never inherits a stale file."""
-    digest = hashlib.sha256(str(rule_set["url"]).encode()).hexdigest()[:16]
+    key = str(rule_set["url"])
+    tag = str(rule_set.get("tag", ""))
+    if tag.startswith("kitewrt-import-"):
+        # An explicit standalone install stages a new revision, even on a
+        # refresh of the same URL. Keep the active file until state commits.
+        key += "\0" + tag
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
     ext = "srs" if _format(rule_set) == "binary" else "json"
     return Path(directory) / f"{digest}.{ext}"
 
@@ -108,35 +114,38 @@ def localize(rule_sets: Sequence[dict[str, Any]], directory: str | Path) -> list
     return out
 
 
-# The keys sing-box 1.14 calls "legacy address filter fields" when they appear
-# in a DNS rule — through a rule-set too. A DNS rule naming a set that holds any
-# of them is FATAL on 1.14 ("Legacy Address Filter Fields in DNS rules is
-# deprecated"). On 1.13 such a set simply never matched a lookup (there is no
-# address yet at query time), so leaving it out of the DNS rules changes nothing.
-_ADDRESS_KEYS = frozenset({"ip_cidr", "ip_is_private"})
-
-
 def classify(rules: Sequence[Any]) -> str:
-    """ "ip" if any rule (logical rules included) filters on the address,
-    otherwise "domain". Only "domain" sets may steer DNS."""
+    """Only sets decided entirely by hostnames can safely participate in DNS."""
+    domains = {"domain", "domain_suffix", "domain_keyword", "domain_regex"}
     stack = list(rules)
     while stack:
         r = stack.pop()
         if not isinstance(r, dict):
-            continue
-        if _ADDRESS_KEYS & r.keys():
             return "ip"
-        stack.extend(r.get("rules") or [])
+        if r.get("type") == "logical":
+            if set(r) - {"type", "mode", "invert", "rules"} or not isinstance(r.get("rules"), list):
+                return "ip"
+            stack.extend(r["rules"])
+        elif set(r) - domains - {"type", "invert"} or not domains.intersection(r):
+            return "ip"
     return "domain"
 
 
-def _kind_path(path: Path) -> Path:
+def kind_path(path: Path) -> Path:
     return path.with_name(path.name + ".kind")
+
+
+def _read_kind(path: Path) -> str | None:
+    with contextlib.suppress(OSError):
+        marker = kind_path(path).read_text().strip()
+        if marker in ("v2:domain", "v2:ip"):
+            return marker[3:]
+    return None
 
 
 def _write_kind(path: Path, kind: str) -> None:
     with contextlib.suppress(OSError):
-        _atomic_write(_kind_path(path), kind.encode())
+        _atomic_write(kind_path(path), f"v2:{kind}".encode())
 
 
 def kinds(rule_sets: Sequence[dict[str, Any]], directory: str | Path | None) -> dict[str, str]:
@@ -147,7 +156,7 @@ def kinds(rule_sets: Sequence[dict[str, Any]], directory: str | Path | None) -> 
     out: dict[str, str] = {}
     for rs in rule_sets:
         tag = str(rs.get("tag", ""))
-        if rs.get("type") == "inline":
+        if rs.get("type", "inline") == "inline":
             out[tag] = classify(rs.get("rules") or [])
         elif rs.get("type") == "local" and rs.get("format") == "source":
             # The user's own source-format file: readable without sing-box.
@@ -160,10 +169,9 @@ def kinds(rule_sets: Sequence[dict[str, Any]], directory: str | Path | None) -> 
             path = local_path(directory, rs)
             if is_placeholder(path):
                 continue
-            with contextlib.suppress(OSError):
-                kind = _kind_path(path).read_text().strip()
-                if kind in ("domain", "ip"):
-                    out[tag] = kind
+            kind = _read_kind(path)
+            if kind is not None:
+                out[tag] = kind
     return out
 
 
@@ -176,7 +184,7 @@ def is_placeholder(path: Path) -> bool:
         data = path.read_bytes()
     except OSError:
         return False
-    return data in (EMPTY_SRS, EMPTY_SOURCE)
+    return data in (EMPTY_SRS, EMPTY_SOURCE) and not kind_path(path).exists()
 
 
 def ensure_present(rule_sets: Sequence[dict[str, Any]], directory: str | Path) -> list[str]:
@@ -191,6 +199,7 @@ def ensure_present(rule_sets: Sequence[dict[str, Any]], directory: str | Path) -
         if path.exists():
             continue
         try:
+            kind_path(path).unlink(missing_ok=True)
             _atomic_write(path, _placeholder(rs))
         except OSError as exc:
             logger.error("could not write a placeholder for rule-set %r: %s", rs.get("tag"), exc)
@@ -226,30 +235,26 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 async def _sing_box_accepts(
-    path: Path, sing_box_bin: str | Path | None
+    path: Path, sing_box_bin: str | Path | None, *, source: bool = False
 ) -> tuple[bool, str, list[Any] | None]:
-    """Ask sing-box itself whether a compiled rule-set is readable — and hand
-    back its rules, decompiled, so the set can be classified. A file it cannot
-    read would be live-reloaded into a broken set and, worse, make the next
-    start FATAL — so it never replaces a working one."""
-    if sing_box_bin is None or not Path(sing_box_bin).is_file():
+    """Compile source or decompile SRS with the native binary before promotion."""
+    if sing_box_bin is None:
         return True, "", None
-    out = path.with_name(path.name + ".check.json")
+    if not Path(sing_box_bin).is_file():
+        return False, "sing-box binary unavailable for rule-set validation", None
+    operation = "compile" if source else "decompile"
+    out = path.with_name(path.name + (".check.srs" if source else ".check.json"))
     try:
+        # Keep the subprocess bounded even for small compressed inputs.
         proc = await asyncio.create_subprocess_exec(
-            # POSIX shells expose RLIMIT_FSIZE without an unsafe preexec_fn
-            # in our threaded daemon. The block unit is 512 or 1024 bytes
-            # depending on the shell; use 1024 so the hard limit is never
-            # larger than MAX_DECOMPILED_BYTES. This child only writes a
-            # disposable validation file, never the live ruleset.
             "sh",
             "-c",
             'ulimit -f "$1" || exit; shift; exec "$@"',
-            "kitewrt-decompile",
+            "kitewrt-rule-set",
             str(max(1, MAX_DECOMPILED_BYTES // 1024)),
             str(sing_box_bin),
             "rule-set",
-            "decompile",
+            operation,
             "--output",
             str(out),
             str(path),
@@ -260,19 +265,21 @@ async def _sing_box_accepts(
         try:
             stdout, _ = await wait_process(proc, communicate(proc), 30.0)
         except (asyncio.TimeoutError, OutputLimitError) as exc:
-            return False, str(exc) or "sing-box rule-set decompile timed out", None
+            return False, str(exc) or f"sing-box rule-set {operation} timed out", None
         if proc.returncode != 0:
             return False, " ".join((stdout or b"").decode(errors="replace").split())[:200], None
-        try:
-            if out.stat().st_size > MAX_DECOMPILED_BYTES:
-                return False, "decompiled rule-set is too large", None
-            rules = json.loads(out.read_bytes()).get("rules")
-        except (OSError, ValueError, AttributeError):
-            rules = None
-        return True, "", rules if isinstance(rules, list) else None
+        if source:
+            return True, "", None
+        if out.stat().st_size > MAX_DECOMPILED_BYTES:
+            return False, "decompiled rule-set is too large", None
+        rules = (await asyncio.to_thread(json.loads, out.read_bytes())).get("rules")
+        if not isinstance(rules, list):
+            return False, "missing decompiled rules", None
+        return True, "", rules
+    except (OSError, ValueError, AttributeError) as exc:
+        return False, str(exc), None
     finally:
-        with contextlib.suppress(OSError):
-            out.unlink()
+        out.unlink(missing_ok=True)
 
 
 async def _validate(
@@ -285,12 +292,26 @@ async def _validate(
             return False, "not a compiled rule-set (no SRS header)", None
         return await _sing_box_accepts(path, sing_box_bin)
     try:
-        doc = json.loads(data)
-    except ValueError as exc:
+        doc = await asyncio.to_thread(json.loads, data)
+    except (ValueError, RecursionError) as exc:
         return False, f"not JSON: {exc}", None
     if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
         return False, "not a source rule-set (no `rules` list)", None
-    return True, "", doc["rules"]
+    ok, why, _ = await _sing_box_accepts(path, sing_box_bin, source=True)
+    return ok, why, doc["rules"] if ok else None
+
+
+async def stage_standalone(
+    directory: Path, data: bytes, rule_set: dict[str, Any], binary: str
+) -> tuple[Path, str]:
+    path = local_path(directory, rule_set)
+    await asyncio.to_thread(path.write_bytes, data)
+    ok, reason, native = await _validate(path, rule_set, binary)
+    if not ok or native is None:
+        raise ValueError(f"invalid standalone rule-set: {reason}")
+    kind = await asyncio.to_thread(classify, native)
+    _atomic_write(kind_path(path), f"v2:{kind}".encode())
+    return path, kind
 
 
 def needs_download(path: Path, *, max_age_s: float = MAX_AGE_S, now: float | None = None) -> bool:
@@ -322,7 +343,7 @@ async def refresh(
         path = local_path(directory, rs)
         if not force and not needs_download(path, max_age_s=max_age_s):
             results[tag] = "fresh"
-            if not _kind_path(path).exists():
+            if _read_kind(path) is None:
                 # Downloaded before kinds were recorded (an upgrade): classify
                 # the file in place. Until this runs the set is "unknown" and
                 # kept out of DNS — which sends its domains to fake-IP.
@@ -353,6 +374,7 @@ async def refresh(
                     _write_kind(path, classify(rules))
                 results[tag] = "unchanged"
                 continue
+            kind_path(path).unlink(missing_ok=True)
             os.replace(new, path)
             # Only after the swap: a kind written first and a failed replace
             # would describe a file that is not there (red-team finding).
@@ -412,3 +434,27 @@ def prune(
         with contextlib.suppress(OSError):
             if t - f.stat().st_mtime >= PRUNE_MIN_AGE_S:
                 f.unlink()
+
+
+def standalone_rules(outbound: str, tag: str, kind: str | None) -> list[dict[str, Any]]:
+    """Apply one native set. With a missing set, never release selected traffic directly."""
+    if kind is None:
+        return [
+            {"network": ["tcp", "udp"], "outbound": "block" if outbound == "block" else "proxy"}
+        ]
+    rules: list[dict[str, Any]] = []
+    if kind == "ip":
+        # FakeIP packets can have only a hostname at this point. Resolve through
+        # the configured proxy DNS before evaluating IP and mixed sets.
+        rules.append({"action": "resolve", "server": "dns-proxy"})
+    rules.append({"rule_set": tag, "outbound": outbound})
+    if outbound == "proxy":
+        # Nonmembers of a dedicated VPN list are direct. The explicit name
+        # rule also gives the DNS builder a direct fallback for domain-only sets.
+        rules.extend(
+            [
+                {"domain_regex": [".+"], "outbound": "direct"},
+                {"network": ["tcp", "udp"], "outbound": "direct"},
+            ]
+        )
+    return rules

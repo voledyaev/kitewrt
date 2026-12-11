@@ -1,4 +1,4 @@
-import type { AppState, Connectivity, ExitIp, MetricsFrame } from './types'
+import type { AppState, Connectivity, ExitIp, MetricsFrame, RuleSetOutbound } from './types'
 
 // Must match kitewrt.state — pinned by
 // tests/test_api.py::test_frontend_dns_defaults_match_the_backend. Both
@@ -83,7 +83,8 @@ export const api = {
   setDns: (doh_url: string, direct_dns: string) =>
     req<AppState>('POST', '/api/dns/config', { doh_url, direct_dns }),
 
-  setRulesUrl: (url: string | null) => req<AppState>('POST', '/api/rules-url', { url }),
+  setRulesUrl: (url: string | null, rule_set_outbound?: RuleSetOutbound) =>
+    req<AppState>('POST', '/api/rules-url', { url, rule_set_outbound }),
   refreshRules: () => req<AppState>('POST', '/api/rules/refresh'),
 
   // The backup is downloaded by a plain link to /api/backup (the browser saves

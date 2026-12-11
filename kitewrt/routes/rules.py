@@ -3,23 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import shutil
+import tempfile
+import uuid
+from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, HTTPException
 
+from kitewrt import rulesets
 from kitewrt.deps import (
     FetcherDep,
     PipelineDep,
+    PipelineLike,
     RulesParser,
     RulesParserDep,
     StateDep,
     commit_and_signal,
 )
-from kitewrt.fetch import FetchError, fetch_url
+from kitewrt.fetch import MAX_BODY_BYTES, FetchError, fetch_url
+from kitewrt.proxied import Fetcher
+from kitewrt.rule_preflight import preflight_rules
 from kitewrt.rules import RulesParseError
 from kitewrt.schemas import RulesURLReq, state_payload
-from kitewrt.state import Data, now_iso
+from kitewrt.singbox.service import SINGBOX_BIN
+from kitewrt.state import Data, RuleSetOutbound, State, now_iso
 
 router = APIRouter(prefix="/api", tags=["rules"])
 
@@ -33,9 +43,10 @@ async def set_rules_url(
     parse_rules: RulesParserDep,
 ) -> dict[str, Any]:
     if not req.url:
-        # Clear: fall back to the bundled default rules.
+
         def clear(d: Data) -> None:
             d.rules_url = ""
+            d.rule_set_outbound = None
             d.rules_fetched_at = ""
             d.rules = []
             d.rule_sets = []
@@ -45,20 +56,7 @@ async def set_rules_url(
             d.applying = True
 
         return state_payload(await commit_and_signal(state, pipeline, clear))
-
-    parsed = await _fetch_and_validate(fetcher, req.url, parse_rules)
-
-    def install(d: Data) -> None:
-        d.rules_url = req.url  # type: ignore[assignment]
-        d.rules_fetched_at = now_iso()
-        d.rules = parsed["rules"]
-        d.rule_sets = parsed["rule_set"]
-        d.rules_bypass_address = parsed["bypass_address"]
-        d.rules_warnings = []
-        d.rules_skipped_count = 0
-        d.applying = True
-
-    return state_payload(await commit_and_signal(state, pipeline, install))
+    return await _install(req.url, req.rule_set_outbound, state, fetcher, pipeline, parse_rules)
 
 
 @router.post("/rules/refresh")
@@ -71,37 +69,87 @@ async def refresh_rules(
     snap = state.snapshot()
     if not snap.rules_url:
         raise HTTPException(400, "no rules_url configured")
-    parsed = await _fetch_and_validate(fetcher, snap.rules_url, parse_rules)
-
-    def install(d: Data) -> None:
-        d.rules_fetched_at = now_iso()
-        d.rules = parsed["rules"]
-        d.rule_sets = parsed["rule_set"]
-        d.rules_bypass_address = parsed["bypass_address"]
-        d.rules_warnings = []
-        d.rules_skipped_count = 0
-        d.applying = True
-
-    return state_payload(await commit_and_signal(state, pipeline, install))
+    return await _install(
+        snap.rules_url,
+        snap.rule_set_outbound,
+        state,
+        fetcher,
+        pipeline,
+        parse_rules,
+        expected=snap,
+    )
 
 
-async def _fetch_and_validate(
-    fetcher: httpx.AsyncClient, url: str, parse_rules: RulesParser
-) -> dict[str, list[dict]]:
+async def _install(
+    url: str,
+    outbound: RuleSetOutbound | None,
+    state: State,
+    fetcher: Fetcher,
+    pipeline: PipelineLike,
+    parse_rules: RulesParser,
+    *,
+    expected: Data | None = None,
+) -> dict[str, Any]:
     try:
-        raw = await fetch_url(fetcher, url)
+        raw = await fetch_url(
+            fetcher, url, max_bytes=rulesets.MAX_RULESET_BYTES if outbound else MAX_BODY_BYTES
+        )
     except FetchError as exc:
         raise HTTPException(502, str(exc)) from exc
-    try:
-        # In a worker thread: parsing is pure CPU over an attacker-sized
-        # document and it was running on the event loop. Measured on the router
-        # with a country-sized `bypass_address` (8,640 networks), one
-        # `POST /api/rules-url` blocked everything else for 29 s — a concurrent
-        # `GET /api/health` took 28,331 ms — because a linear dedupe scan made
-        # the validator quadratic. That is fixed, but the remaining ~4 s is
-        # still `ipaddress` object construction per entry, and no amount of
-        # tuning makes an unbounded document safe to parse inline.
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, parse_rules, raw)
-    except RulesParseError as exc:
-        raise HTTPException(400, str(exc)) from exc
+
+    directory = rulesets.ruleset_dir(state.directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        staged = Path(tmp)
+        candidate: Path | None = None
+        try:
+            if outbound:
+                binary = shutil.which("sing-box") or SINGBOX_BIN
+                rs = {
+                    "type": "remote",
+                    "tag": f"kitewrt-import-{uuid.uuid4().hex}",
+                    "url": url,
+                    "format": "binary" if raw.startswith(b"SRS") else "source",
+                }
+                # Validate the exact bytes that will be installed. The active cache
+                # is untouched until the complete derived configuration passes too.
+                try:
+                    candidate, kind = await rulesets.stage_standalone(staged, raw, rs, binary)
+                except ValueError as exc:
+                    raise RulesParseError(str(exc)) from exc
+                document = {
+                    "rules": rulesets.standalone_rules(outbound, rs["tag"], kind),
+                    "rule_set": [rs],
+                }
+                parsed = await asyncio.to_thread(parse_rules, json.dumps(document))
+            else:
+                if raw.startswith(b"SRS"):
+                    raise RulesParseError("select an outbound to import a standalone rule-set")
+                parsed = await asyncio.to_thread(parse_rules, raw)
+            await preflight_rules(state.snapshot(), parsed, staged if outbound else directory)
+        except RulesParseError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        def install(d: Data) -> None:
+            if expected is not None and (
+                d.rules_url != url
+                or d.rule_set_outbound != outbound
+                or d.rule_sets != expected.rule_sets
+                or d.rules != expected.rules
+            ):
+                raise HTTPException(409, "rules source changed while refreshing")
+            if candidate is not None:
+                target = directory / candidate.name
+                os.replace(candidate, target)
+                os.replace(rulesets.kind_path(candidate), rulesets.kind_path(target))
+            d.rules_url = url
+            d.rule_set_outbound = outbound
+            d.rules_fetched_at = now_iso()
+            d.rules = parsed["rules"]
+            d.rule_sets = parsed["rule_set"]
+            d.rules_bypass_address = parsed["bypass_address"]
+            d.rules_warnings = []
+            d.rules_skipped_count = 0
+            d.applying = True
+
+        return state_payload(await commit_and_signal(state, pipeline, install))

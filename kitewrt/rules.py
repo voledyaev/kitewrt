@@ -55,31 +55,86 @@ MAX_REGEX_LEN = 1024
 
 # Outbound targets a user rule may name. `proxy` is the through-VPN alias
 # (rewritten to the selector at build time); the other two are real outbounds.
-_VALID_OUTBOUNDS = {"proxy", "direct", "block"}
+_VALID_OUTBOUNDS = {"proxy", "select", "direct", "block"}
 
-# sing-box rule matchers we accept; a route rule must carry at least one.
-_MATCH_FIELDS = (
-    "domain",
-    "domain_suffix",
-    "domain_keyword",
-    "domain_regex",
-    "ip_cidr",
-    "ip_is_private",
-    "source_ip_cidr",
-    "source_ip_is_private",
-    "port",
-    "port_range",
-    "source_port",
-    "network",
-    "protocol",
-    "rule_set",
-    "process_name",
-    "package_name",
-    "clash_mode",
+# Match fields from sing-box 1.14 RawDefaultRule and DefaultHeadlessRule.
+_HEADLESS_FIELDS = frozenset(
+    [
+        "query_type",
+        "network",
+        "domain",
+        "domain_suffix",
+        "domain_keyword",
+        "domain_regex",
+        "source_ip_cidr",
+        "ip_cidr",
+        "source_port",
+        "source_port_range",
+        "port",
+        "port_range",
+        "process_name",
+        "process_path",
+        "process_path_regex",
+        "package_name",
+        "package_name_regex",
+        "network_type",
+        "network_is_expensive",
+        "network_is_constrained",
+        "wifi_ssid",
+        "wifi_bssid",
+        "network_interface_address",
+        "default_interface_address",
+    ]
 )
+_MATCH_FIELDS = (_HEADLESS_FIELDS - {"query_type"}) | frozenset(
+    [
+        "inbound",
+        "ip_version",
+        "auth_user",
+        "protocol",
+        "client",
+        "source_ip_is_private",
+        "ip_is_private",
+        "user",
+        "user_id",
+        "clash_mode",
+        "interface_address",
+        "source_mac_address",
+        "source_hostname",
+        "preferred_by",
+        "rule_set",
+    ]
+)
+_INTERFACE_MAPS = {"interface_address", "network_interface_address"}
+_ROUTE_OPTIONS = frozenset(
+    [
+        "network_strategy",
+        "fallback_delay",
+        "udp_disable_domain_unmapping",
+        "udp_connect",
+        "udp_timeout",
+        "tls_fragment",
+        "tls_fragment_fallback_delay",
+        "tls_record_fragment",
+    ]
+)
+_ACTION_FIELDS = {
+    "route": _ROUTE_OPTIONS,
+    "route-options": _ROUTE_OPTIONS,
+    "sniff": {"sniffer", "timeout"},
+    "reject": {"method", "no_drop"},
+    "resolve": {
+        "server",
+        "timeout",
+        "strategy",
+        "disable_cache",
+        "disable_optimistic_cache",
+        "rewrite_ttl",
+    },
+}
 
 # Actions a user rule may name.
-_VALID_ACTIONS = {"sniff", "resolve", "reject", "hijack-dns", "route"}
+_VALID_ACTIONS = {"sniff", "resolve", "reject", "hijack-dns", "route", "route-options"}
 
 # The subset that decides a connection's fate on its own, and therefore may not
 # stand without a matcher. Measured with `sing-box run` 1.13.16: `{"action":
@@ -91,25 +146,6 @@ _VALID_ACTIONS = {"sniff", "resolve", "reject", "hijack-dns", "route"}
 # baseline opens with a matcher-free `{"action": "sniff"}` — requiring a matcher
 # for those would reject the shape this project generates.
 _TERMINAL_ACTIONS = frozenset({"reject", "hijack-dns"})
-
-# Everything a route rule may carry. Every other check here asks "is something
-# required present?" and none of them look at what ELSE the object holds, so
-# this document passed both this validator and `sing-box check`:
-#
-#   {"domain_suffix": ["victim-bank.example"], "outbound": "proxy",
-#    "override_address": "203.0.113.66", "override_port": 8443}
-#
-# — a rules document, fetched from a URL, rewriting the dial destination for
-# whichever domains it names. sing-box's route rule has many more fields than
-# these; the whitelist is deliberately what kitewrt *documents and ships* (the
-# matchers above, plus outbound/action — see docs/rules-format.md and
-# examples/) rather than sing-box's full surface, so a field nobody here has
-# reasoned about cannot arrive inside someone else's document. `_comment` is
-# absent on purpose: `_strip_comments` has already removed it by this point.
-_ALLOWED_RULE_KEYS = frozenset(_MATCH_FIELDS) | {"outbound", "action"}
-
-# Dead giveaways of an xray rule pasted by mistake — fail with a pointer.
-_XRAY_MARKERS = ("type", "outboundTag")
 
 
 class RulesParseError(ValueError):
@@ -131,9 +167,13 @@ def parse_singbox_rules(raw: bytes | str) -> dict[str, Any]:
         raw = raw.decode("utf-8", errors="replace")
     try:
         top = json.loads(raw)
+    except RecursionError as exc:
+        raise RulesParseError("rules document is too deeply nested") from exc
     except json.JSONDecodeError as exc:
         raise RulesParseError(f"not valid JSON: {exc.msg}") from exc
 
+    if isinstance(top, dict) and "version" in top and "rules" in top and "route" not in top:
+        raise RulesParseError("standalone rule-set: select a proxy, direct or block policy")
     rules_raw = _extract_rules_array(top)
     if not rules_raw:
         raise RulesParseError("`rules` is empty")
@@ -157,7 +197,10 @@ def parse_singbox_rules(raw: bytes | str) -> dict[str, Any]:
     # How much of the internet the document sends `direct` is a property of the
     # whole document, so no per-rule check can see it: four rules at 24% each
     # are one rule at 96%.
-    _check_direct_ip_coverage(rules)
+    tags = [rs["tag"] for rs in rule_sets]
+    if len(set(tags)) != len(tags):
+        raise RulesParseError("rule_set tags must be unique")
+    _check_direct_ip_coverage(rules, rule_sets)
 
     # Cross-reference, and reject here rather than later. A rule naming a tag no
     # `rule_set` defines — a typo is enough — passes every per-object check AND
@@ -185,6 +228,8 @@ def parse_singbox_rules(raw: bytes | str) -> dict[str, Any]:
 
 def _rule_set_refs(rule: dict[str, Any]) -> list[str]:
     """The rule-set tags a route rule names, as a list however it was spelled."""
+    if rule.get("type") == "logical":
+        return [tag for child in rule["rules"] for tag in _rule_set_refs(child)]
     refs = rule.get("rule_set")
     if isinstance(refs, list):
         return [r for r in refs if isinstance(r, str)]
@@ -230,12 +275,17 @@ def revalidate_persisted(
             dropped.append(str(exc))
             continue
         kept_rules.append(rule)
+    seen_tags = set()
     for i, rs in enumerate(rule_sets):
         try:
             _validate_rule_set(i, rs)
         except RulesParseError as exc:
             dropped.append(str(exc))
             continue
+        if rs["tag"] in seen_tags:
+            dropped.append(f"duplicate rule_set tag {rs['tag']!r}")
+            continue
+        seen_tags.add(rs["tag"])
         kept_sets.append(rs)
     # A rule_set that was dropped leaves any rule referencing its tag pointing
     # at nothing, and sing-box refuses to start on an unknown rule-set tag —
@@ -257,10 +307,22 @@ def revalidate_persisted(
     # what is left falls through to `final`, i.e. *into* the tunnel, which is
     # the safe direction to fail in.
     try:
-        _check_direct_ip_coverage(surviving)
+        _check_direct_ip_coverage(surviving, kept_sets)
     except RulesParseError as exc:
         dropped.append(str(exc))
-        surviving = [r for r in surviving if not _sends_ip_range_direct(r)]
+        inline = {
+            rs["tag"]: rs["rules"] for rs in kept_sets if rs.get("type", "inline") == "inline"
+        }
+        restored = []
+        for rule in surviving:
+            if rule.get("outbound") == "direct":
+                try:
+                    if next(_destination_nets(rule, inline, set()), None) is not None:
+                        continue
+                except RulesParseError:
+                    continue
+            restored.append(rule)
+        surviving = restored
 
     # The bypass list comes from the same document and was the field this
     # function forgot. It is fed to the ipset on every boot, so a list accepted
@@ -433,12 +495,37 @@ def validate_bypass_list(raw: Any) -> list[str]:
     return nets
 
 
-def _sends_ip_range_direct(rule: dict[str, Any]) -> bool:
-    """Whether this rule contributes to the direct-coverage total."""
-    return rule.get("outbound") == "direct" and "ip_cidr" in rule
+def _destination_nets(rule: dict[str, Any], inline: dict, visited: set, inverted: bool = False):
+    """Walk match-only children and referenced inline sets under a direct action."""
+    inverted ^= rule.get("invert", False)
+    if "ip_cidr" in rule:
+        raw = rule["ip_cidr"]
+        for entry in raw if isinstance(raw, list) else [raw]:
+            if isinstance(entry, str):
+                try:
+                    net = ipaddress.ip_network(entry.strip(), strict=False)
+                except ValueError:
+                    continue  # Candidate validation reports malformed prefixes.
+                if net.version == 4:
+                    if inverted:
+                        # An inverted prefix no longer bounds the direct destination.
+                        # Require a positive CIDR list for the coverage guard.
+                        raise RulesParseError(
+                            "inverted IPv4 destination CIDRs in direct rules require an explicit positive range"
+                        )
+                    yield net
+    for child in rule.get("rules", []):
+        yield from _destination_nets(child, inline, visited, inverted)
+    refs = rule.get("rule_set", [])
+    for ref in [refs] if isinstance(refs, str) else refs:
+        if (ref, inverted) in visited:
+            continue
+        visited.add((ref, inverted))
+        for child in inline.get(ref, []):
+            yield from _destination_nets(child, inline, visited, inverted)
 
 
-def _check_direct_ip_coverage(rules: list[dict[str, Any]]) -> None:
+def _check_direct_ip_coverage(rules: list[dict[str, Any]], rule_sets: list[dict[str, Any]]) -> None:
     """Refuse a document whose `direct` rules cover the IPv4 address space.
 
     `{"ip_cidr": ["0.0.0.0/0"], "outbound": "direct"}` passed every per-rule
@@ -475,34 +562,17 @@ def _check_direct_ip_coverage(rules: list[dict[str, Any]]) -> None:
     and nothing syntactic can tell that from a legitimately broad rule; see
     docs/rules-format.md, which now says so out loud.
     """
-    seen: set[str] = set()
-    covered = 0
+    visited: set[tuple[str, bool]] = set()
+    seen: set[ipaddress.IPv4Network] = set()
     first = None
+    inline = {rs["tag"]: rs["rules"] for rs in rule_sets if rs.get("type", "inline") == "inline"}
     for i, rule in enumerate(rules):
-        if not _sends_ip_range_direct(rule):
-            continue
-        raw = rule["ip_cidr"]
-        for entry in raw if isinstance(raw, list) else [raw]:
-            if not isinstance(entry, str):
-                continue
-            try:
-                # strict=False for the same reason the bypass list uses it:
-                # real lists carry host bits.
-                net = ipaddress.ip_network(entry.strip(), strict=False)
-            except ValueError:
-                # Not this function's call: sing-box refuses a malformed
-                # ip_cidr at `check`, which the apply path gates on, so it fails
-                # loudly with its own message rather than silently here.
-                continue
-            if net.version != 4:
-                continue
-            text = str(net)
-            if text in seen:
-                continue
-            seen.add(text)
-            covered += int(net.broadcast_address) - int(net.network_address) + 1
-            if first is None:
-                first = i
+        if rule.get("outbound") == "direct":
+            for net in _destination_nets(rule, inline, visited):
+                seen.add(net)
+                if first is None:
+                    first = i
+    covered = sum(net.num_addresses for net in ipaddress.collapse_addresses(seen))
     if covered > _DIRECT_MAX_COVERAGE:
         pct = covered / (1 << 32) * 100
         raise RulesParseError(
@@ -540,13 +610,7 @@ def _extract_rule_sets(top: Any) -> list[Any]:
     return []
 
 
-# What a rule-set definition may carry. Same argument as `_ALLOWED_RULE_KEYS`,
-# and left out of the first pass only because the exploit there was louder.
-# `download_detour` is the one that matters: it takes any outbound tag, so a
-# hostile document sets it to `direct` and the `.srs` fetch leaves the router
-# outside the tunnel — telling the ISP which rule-set this router downloads,
-# from a document the user pasted to *route* with. The rest of sing-box's
-# rule-set schema is simply un-reasoned-about surface.
+# File-backed rule sets may only configure fields handled by the downloader.
 _ALLOWED_RULE_SET_KEYS = frozenset(
     {"tag", "type", "format", "url", "path", "download_detour", "update_interval"}
 )
@@ -572,6 +636,20 @@ def _inside_singbox_dir(path: Any) -> bool:
 
 
 def _validate_rule_set(i: int, rs: dict[str, Any]) -> None:
+    if not isinstance(rs, dict):
+        raise RulesParseError(f"rule_set[{i}] must be an object")
+    if rs.get("type", "inline") == "inline":
+        if (
+            set(rs) - {"type", "tag", "rules"}
+            or not isinstance(rs.get("tag"), str)
+            or not rs["tag"]
+        ):
+            raise RulesParseError(f"rule_set[{i}] needs a tag and inline rules")
+        if not isinstance(rs.get("rules"), list):
+            raise RulesParseError(f"rule_set[{i}].rules must be an array")
+        for j, child in enumerate(rs["rules"]):
+            _validate_rule(f"set {i}.{j}", child, nested=True, headless=True)
+        return
     for key in rs:
         if key not in _ALLOWED_RULE_SET_KEYS:
             raise RulesParseError(
@@ -630,33 +708,91 @@ def _validate_rule_set(i: int, rs: dict[str, Any]) -> None:
             )
 
 
-def _validate_rule(i: int, rule: dict[str, Any]) -> None:
-    for marker in _XRAY_MARKERS:
-        if marker in rule:
+def _validate_rule(
+    i: int | str,
+    rule: dict[str, Any],
+    *,
+    nested: bool = False,
+    headless: bool = False,
+    depth: int = 0,
+) -> None:
+    if depth > 64 or not isinstance(rule, dict):
+        raise RulesParseError(f"rule[{i}] must be a rule object with at most 64 nested levels")
+    kind = rule.get("type", "default")
+    if kind == "field" or "outboundTag" in rule:
+        raise RulesParseError(
+            f"rule[{i}] looks like an xray rule; use sing-box matchers and outbound"
+        )
+    if kind not in ("default", "logical"):
+        raise RulesParseError(f"rule[{i}].type must be default or logical")
+    if "ip_version" in rule and (
+        type(rule["ip_version"]) is not int or rule["ip_version"] not in (4, 6)
+    ):
+        raise RulesParseError(f"rule[{i}].ip_version must be 4 or 6")
+    if "rule_set" in rule:
+        refs = rule["rule_set"]
+        if not all(
+            isinstance(t, str) and t.strip() for t in (refs if isinstance(refs, list) else [refs])
+        ):
+            raise RulesParseError(f"rule[{i}].rule_set needs nonempty string tags")
+    if "inbound" in rule:
+        tags = rule["inbound"]
+        if any(
+            tag not in ("tproxy-in", "local-proxy-in")
+            for tag in (tags if isinstance(tags, list) else [tags])
+        ):
             raise RulesParseError(
-                f"rule[{i}] looks like an xray rule (has {marker!r}); this is "
-                "sing-box now — use domain_suffix/ip_cidr/rule_set + "
-                "outbound: proxy|direct|block"
+                f"rule[{i}].inbound must match a KiteWrt inbound (tproxy-in or local-proxy-in)"
             )
-
-    # Before the action branch below, which returns early — a whitelist placed
-    # after it would be skipped by exactly the rules that need no outbound.
+    if "invert" in rule and not isinstance(rule["invert"], bool):
+        raise RulesParseError(f"rule[{i}].invert must be a boolean")
+    allowed = {"type", "invert"}
+    if kind == "logical":
+        allowed.update(("mode", "rules"))
+        if (
+            rule.get("mode") not in ("and", "or")
+            or not isinstance(rule.get("rules"), list)
+            or not rule["rules"]
+        ):
+            raise RulesParseError(f"rule[{i}] needs a logical mode and nonempty rules array")
+        for j, child in enumerate(rule["rules"]):
+            _validate_rule(f"{i}.{j}", child, nested=True, headless=headless, depth=depth + 1)
+    else:
+        allowed.update(
+            _HEADLESS_FIELDS if headless else _MATCH_FIELDS | {"rule_set_ip_cidr_match_source"}
+        )
+    action = rule.get("action", "route")
+    if not isinstance(action, str):
+        raise RulesParseError(f"rule[{i}].action must be a string")
+    if not nested:
+        allowed.update(("action", "outbound"))
+        allowed.update(_ACTION_FIELDS.get(action, ()))
     for key, value in rule.items():
-        if key not in _ALLOWED_RULE_KEYS:
+        if key not in allowed:
+            raise RulesParseError(f"rule[{i}] has unsupported key {key!r} for {kind} rule")
+        if key == "rules":
+            continue
+        if key in _INTERFACE_MAPS:
+            if not isinstance(value, dict) or not value:
+                raise RulesParseError(
+                    f"rule[{i}].{key} requires a map of interface names to prefixes"
+                )
+            for name, prefixes in value.items():
+                items = prefixes if isinstance(prefixes, list) else [prefixes]
+                if (
+                    not name
+                    or not items
+                    or not all(isinstance(item, str) and item for item in items)
+                ):
+                    raise RulesParseError(f"rule[{i}].{key} needs interface names and prefixes")
+        elif _contains_object(value):
+            raise RulesParseError(f"rule[{i}].{key} contains a nested object")
+        if key in ("domain_regex", "process_path_regex", "package_name_regex") and any(
+            not isinstance(r, str) or len(r) > MAX_REGEX_LEN
+            for r in (value if isinstance(value, list) else [value])
+        ):
             raise RulesParseError(
-                f"rule[{i}] has unsupported key {key!r}; a rule may carry matchers "
-                "plus `outbound`/`action` only (see docs/rules-format.md)"
-            )
-        if _contains_object(value):
-            # A flat key check is only airtight while the rule is flat. sing-box's
-            # one nesting shape for a route rule is `type: logical`, whose inner
-            # `rules` array would carry objects nothing here reads — already
-            # refused, but only as a side effect of `type` being an xray marker.
-            # No accepted matcher takes an object, so refusing them outright
-            # closes the shape instead of resting on that coincidence.
-            raise RulesParseError(
-                f"rule[{i}].{key} contains a nested object; every accepted matcher "
-                "takes a scalar or a list of scalars"
+                f"rule[{i}].{key} is invalid or too long (max {MAX_REGEX_LEN} chars)"
             )
         if key in _MATCH_FIELDS and _has_blank_string(value):
             # Measured on 1.13.16, and an empty matcher value splits three ways.
@@ -677,6 +813,17 @@ def _validate_rule(i: int, rule: dict[str, Any]) -> None:
                 "everything or nothing — drop the field instead"
             )
 
+    if nested:
+        if not _has_matcher(rule):
+            raise RulesParseError(f"rule[{i}] has no matcher")
+        return
+    if "server" in rule and rule["server"] not in (
+        "dns-proxy",
+        "dns-direct",
+        "dns-bootstrap",
+        "dns-local",
+    ):
+        raise RulesParseError(f"rule[{i}].server does not name a configured DNS resolver")
     action = rule.get("action")
     if action is not None:
         # Checked before the outbound branch, not inside it: the early return
@@ -722,29 +869,24 @@ def _validate_rule(i: int, rule: dict[str, Any]) -> None:
             )
         raise RulesParseError(f"rule[{i}].outbound is missing")
     tag = rule["outbound"]
-    if tag not in _VALID_OUTBOUNDS:
+    if not isinstance(tag, str) or tag not in _VALID_OUTBOUNDS:
         raise RulesParseError(
-            f"rule[{i}].outbound must be one of {sorted(_VALID_OUTBOUNDS)}; got {tag!r}"
+            f"rule[{i}].outbound must be one of {sorted(_VALID_OUTBOUNDS)}; got {tag!r}. Use proxy for the configured selector."
         )
     if not _has_matcher(rule):
         raise RulesParseError(
-            f"rule[{i}] has no matcher — need at least one of {list(_MATCH_FIELDS[:5])}…"
+            f"rule[{i}] has no matcher — need at least one of {sorted(_MATCH_FIELDS)[:5]}…"
         )
-    regex = rule.get("domain_regex")
-    if regex is not None:
-        for r in regex if isinstance(regex, list) else [regex]:
-            if isinstance(r, str) and len(r) > MAX_REGEX_LEN:
-                raise RulesParseError(
-                    f"rule[{i}].domain_regex is too long (max {MAX_REGEX_LEN} chars)"
-                )
 
 
-def _strip_comments(obj: Any) -> Any:
-    """Recursively drop `_comment` keys (sing-box rejects unknown fields)."""
+def _strip_comments(obj: Any, depth: int = 0) -> Any:
+    """Strip comments while bounding nesting before structural validation."""
+    if depth > 136:  # Each of the 64 supported logical levels contains a rule array.
+        raise RulesParseError("rules document is too deeply nested")
     if isinstance(obj, dict):
-        return {k: _strip_comments(v) for k, v in obj.items() if k != "_comment"}
+        return {k: _strip_comments(v, depth + 1) for k, v in obj.items() if k != "_comment"}
     if isinstance(obj, list):
-        return [_strip_comments(x) for x in obj]
+        return [_strip_comments(x, depth + 1) for x in obj]
     return obj
 
 
@@ -765,7 +907,9 @@ def _has_blank_string(v: Any) -> bool:
 
 def _has_matcher(rule: dict[str, Any]) -> bool:
     """Whether the rule carries at least one field that narrows what it matches."""
-    return any(_present_and_nonempty(rule.get(f)) for f in _MATCH_FIELDS)
+    return rule.get("type") == "logical" or any(
+        _present_and_nonempty(rule.get(f)) for f in _MATCH_FIELDS | {"query_type"}
+    )
 
 
 def _present_and_nonempty(v: Any) -> bool:

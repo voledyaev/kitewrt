@@ -388,11 +388,17 @@ class SingBoxDataPlane:
         if self._ruleset_dir is None:
             return build_config(snap)
         ensure_present(snap.rule_sets, self._ruleset_dir)
-        return build_config(
-            snap,
-            ruleset_dir=self._ruleset_dir,
-            ruleset_kinds=rulesets.kinds(snap.rule_sets, self._ruleset_dir),
-        )
+        kinds = rulesets.kinds(snap.rule_sets, self._ruleset_dir)
+        if snap.rule_set_outbound:
+            # The cache may be absent on restore, or a refreshed set may switch
+            # from pure domains to mixed addresses without a change of URL.
+            tag = snap.rule_sets[0]["tag"] if len(snap.rule_sets) == 1 else ""
+            snap = snap.model_copy(
+                update={
+                    "rules": rulesets.standalone_rules(snap.rule_set_outbound, tag, kinds.get(tag)),
+                }
+            )
+        return build_config(snap, ruleset_dir=self._ruleset_dir, ruleset_kinds=kinds)
 
     async def ensure_materialized(self, snap: Data) -> tuple[bool, str]:
         """Materialize configured outbounds while On for per-node delay tests."""

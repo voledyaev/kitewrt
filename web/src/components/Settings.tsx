@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, AUTO_DOH_URL, DEFAULT_DIRECT_DNS, DEFAULT_DOH_URL } from "../api";
+import type { RuleSetOutbound } from "../types";
 import { useStore } from "../store";
 import { fmtRelative, fmtTime, maskedSource } from "../format";
 import { ActionButton, Panel } from "./parts";
@@ -148,11 +149,20 @@ function RuleCount({
   );
 }
 
+const ruleImportModes = {
+  routes: "Use actions from route rules",
+  proxy: "Rule-set: VPN for matches, direct otherwise",
+  direct: "Rule-set: direct for matches, VPN otherwise",
+  block: "Rule-set: block matches, VPN otherwise",
+} as const;
+
 function RulesCard() {
   const { state, run, busy, clock } = useStore();
   const { confirm, element: confirmEl } = useConfirm();
   const [url, setUrl] = useState("");
   const [showWarnings, setShowWarnings] = useState(false);
+  const [mode, setMode] = useState<"routes" | RuleSetOutbound>("routes");
+  const [replacing, setReplacing] = useState(false);
   const busyOrApplying = busy || state!.applying;
   const hasRules = !!state!.rules_url;
   const warnings = state!.rules_warnings ?? [];
@@ -170,7 +180,7 @@ function RulesCard() {
 
   return (
     <Panel label="routing rules">
-      {hasRules ? (
+      {hasRules && !replacing ? (
         <div className="space-y-3">
           <Reveal
             what="rules URL"
@@ -181,6 +191,9 @@ function RulesCard() {
             <span className="lbl txt-faint" title={fmtTime(state!.rules_fetched_at)}>
               fetched {fmtRelative(state!.rules_fetched_at, clock)}
             </span>
+            {state!.rule_set_outbound && (
+              <span className="text-meta txt-muted">{ruleImportModes[state!.rule_set_outbound]}</span>
+            )}
             <RuleCount n={state!.rules_count} one="rule" many="rules" />
             {state!.rule_sets_count > 0 && (
               <RuleCount
@@ -251,6 +264,13 @@ function RulesCard() {
             <ActionButton disabled={busyOrApplying} onClick={() => run(() => api.refreshRules())}>
               refresh rules
             </ActionButton>
+            <ActionButton disabled={busyOrApplying} onClick={() => {
+              setUrl(state!.rules_url);
+              setMode(state!.rule_set_outbound ?? "routes");
+              setReplacing(true);
+            }}>
+              replace source
+            </ActionButton>
             <ActionButton disabled={busyOrApplying} onClick={resetToDefault}>
               reset to default
             </ActionButton>
@@ -259,18 +279,28 @@ function RulesCard() {
       ) : (
         <div className="space-y-3.5">
           <p className="max-w-[70ch] text-body leading-relaxed txt-muted">
-            KiteWrt is using its built-in rules. Import a sing-box route-rules
-            document to choose which destinations use the proxy or go direct.
+            Import sing-box route rules, or choose how to route matches from a standalone JSON or SRS rule-set.
           </p>
           <form
             className="flex max-w-xl flex-wrap items-end gap-2"
             onSubmit={async (e) => {
               e.preventDefault();
               if (!url.trim()) return;
-              const { ok } = await run(() => api.setRulesUrl(url.trim()));
-              if (ok) setUrl("");
+              const { ok } = await run(() => api.setRulesUrl(url.trim(), mode === "routes" ? undefined : mode));
+              if (ok) {
+                setUrl("");
+                setReplacing(false);
+              }
             }}
           >
+            <Field label="import mode" className="w-full">
+              <select className="select select-bordered w-full" value={mode}
+                onChange={(e) => setMode(e.target.value as keyof typeof ruleImportModes)}>
+                {Object.entries(ruleImportModes).map(([key, label]) => (
+                  <option key={key} value={key}>{label}</option>
+                ))}
+              </select>
+            </Field>
             <Field label="rules url" className="min-w-[16rem] flex-1">
               <TextInput
                 mono
@@ -286,8 +316,13 @@ function RulesCard() {
               busy={busy}
               disabled={busyOrApplying || !url.trim()}
             >
-              set rules url
+              apply rules
             </ActionButton>
+            {replacing && (
+              <ActionButton type="button" disabled={busyOrApplying} onClick={() => setReplacing(false)}>
+                cancel
+              </ActionButton>
+            )}
           </form>
         </div>
       )}

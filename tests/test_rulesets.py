@@ -308,3 +308,36 @@ async def test_decompile_file_size_is_bounded_and_cleaned(tmp_path, monkeypatch)
     ok, _, _ = await asyncio.wait_for(rulesets._sing_box_accepts(source, binary), timeout=2)
     assert not ok
     assert not source.with_name(source.name + ".check.json").exists()
+
+
+def test_standalone_connection_fields_keep_dns_conservative():
+    rules = [{"port": 443, "domain_suffix": ["example.test"]}]
+    assert rulesets.classify(rules) == "ip"
+    assert rulesets.classify([{"type": "logical", "mode": "and", "rules": rules}]) == "ip"
+    assert rulesets.standalone_rules("proxy", "sample", "ip")[0] == {
+        "action": "resolve",
+        "server": "dns-proxy",
+    }
+    assert rulesets.standalone_rules("proxy", "sample", None)[0]["outbound"] == "proxy"
+    assert rulesets.standalone_rules("block", "sample", None)[0]["outbound"] == "block"
+
+
+async def test_standalone_binary_and_malformed_source_against_native_binary(tmp_path):
+    import shutil
+    import subprocess
+
+    binary = shutil.which("sing-box")
+    if not binary:
+        pytest.skip("native sing-box required")
+    source = tmp_path / "input.json"
+    source.write_text('{"version":1,"rules":[{"ip_cidr":["203.0.113.0/24"]}]}')
+    compiled = tmp_path / "input.srs"
+    subprocess.run([binary, "rule-set", "compile", "-o", str(compiled), str(source)], check=True)
+    _, kind = await rulesets.stage_standalone(tmp_path, compiled.read_bytes(), BIN, binary)
+    assert kind == "ip"
+    with pytest.raises(ValueError, match="invalid standalone rule-set"):
+        await rulesets.stage_standalone(tmp_path, b"SRSinvalid", BIN, binary)
+    with pytest.raises(ValueError, match="invalid standalone rule-set"):
+        await rulesets.stage_standalone(
+            tmp_path, b'{"version":1,"rules":[{"unknown_field":true}]}', SRC, binary
+        )

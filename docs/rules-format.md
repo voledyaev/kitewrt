@@ -4,10 +4,27 @@ kitewrt accepts routing rules in **sing-box's native route-rule JSON** — the s
 shape sing-box uses for entries under `route.rules` in its `config.json`. No
 custom DSL, no proprietary format.
 
+### Import a community rule-set by URL
+
+In **Settings → routing rules**, choose the import mode that matches the source:
+
+| Source | Mode | Other destinations |
+| --- | --- | --- |
+| Route document with actions | Use actions from route rules | Determined by the document and router defaults |
+| Standalone source JSON or binary SRS rule-set | VPN for matches | Direct |
+| Standalone source JSON or binary SRS rule-set | Direct for matches | VPN |
+| Standalone source JSON or binary SRS rule-set | Block matches | VPN |
+
+A source rule-set contains a version and headless rules, such as
+`{"version":3,"rules":[{"domain_suffix":["example.org"]}]}`.
+The routing choice belongs to the router and is reused on refresh. The
+router's built-in local-network and infrastructure rules still take precedence.
+Use **replace source** to validate a new selection while the previous policy is active.
+
 > **This changed in v2.** Earlier versions took Xray's `{"routing": {"rules":
 > [...]}}` format with `outboundTag` / `type: "field"`. The data plane is now
 > sing-box, so rules are sing-box-native. A pasted-in xray rule (one that
-> carries `type` or `outboundTag`) is **rejected** with a pointer to the new
+> carries `type: "field"` or `outboundTag`) is **rejected** with a pointer to the new
 > shape — see [Migrating from xray](#migrating-from-xray-rules) below.
 
 This means you can:
@@ -120,16 +137,17 @@ Every route rule must have:
   - `direct` — bypass the VPN, send straight to the internet
   - `proxy` — send through the active VLESS server (an alias kitewrt rewrites to
     its internal selector tag at build time, so your file stays portable)
+  - `select` — the active selector, also accessible by its portable alias `proxy`
   - `block` — drop the connection
 - **At least one match field** — typically `domain_suffix`, `ip_cidr`, or
   `rule_set`, but sing-box supports more (see the table below).
 
 Standalone **action** rules are also accepted, but you rarely need them —
 kitewrt already prepends `sniff` + the LAN DNS hijack. (`block` is accepted as
-sugar and emitted as the modern `reject` action.) The five actions differ in
+sugar and emitted as the modern `reject` action.) These actions differ in
 what they may leave out:
 
-- `sniff` / `resolve` only annotate a connection and matching continues past
+- `sniff` / `resolve` / `route-options` only annotate a connection and matching continues past
   them, so they may stand alone with no matcher at all;
 - `reject` / `hijack-dns` decide the connection's fate, so they need at least
   one match field — see [Nothing that quietly turns the VPN
@@ -139,20 +157,23 @@ what they may leave out:
 
 No other action may carry an `outbound`.
 
-### Nothing else is accepted
+### Native predicates and actions
 
-A rule may carry **match fields plus `outbound` / `action`, and nothing else**.
-Any other key is rejected naming the key and the rule it was in
-(`rule[3] has unsupported key 'override_address'`), and so is a rule containing
-a nested JSON object — no match field takes one.
+KiteWrt accepts native sing-box 1.14 default rules, including an explicit
+`"type":"default"`, and nested `logical` rules using `and`, `or` and `invert`.
+Each child is a predicate. Put the action or outbound on the outer rule.
+The importer checks rule-set references throughout the tree. OpenWrt can
+only match metadata available for that connection (for example, forwarded
+LAN traffic does not ordinarily identify the originating app's process).
 
-sing-box's own route rule has more fields than that, and this is not an
-oversight: your rules file may come from someone else, and sing-box's
-`override_address` / `override_port` rewrite the *dial destination* for
-whichever domains a rule matches. A document that did so passed validation and
-`sing-box check` alike, because every other check here asks whether something
-required is present, not what else came along. The accepted set is therefore
-what this page documents, not sing-box's full surface.
+Supported action settings include sniffers and timeouts, the reject method,
+resolver strategy, caching options and TTL, and UDP, network-strategy and
+TLS fragmentation options on `route` / `route-options`. A `resolve` action
+may name `dns-proxy`, `dns-bootstrap`, `dns-local` or `dns-direct`. Use the
+generated inbound tags `tproxy-in` and `local-proxy-in` when matching by
+inbound. A fetched routing document cannot add new nodes, DNS servers, dial
+address/port overrides, or spoof a TLS hostname. Unknown fields and references
+produce import errors. The installed sing-box build checks the resulting configuration.
 
 ### Nothing that quietly turns the VPN off
 
@@ -164,7 +185,10 @@ even though sing-box would happily run them. Each of these passed validation,
   "direct"}`, or the same thing split across several rules, takes every raw-IP
   destination out of the tunnel while the dashboard still reports the VPN on.
   The limit is a *total*, not a prefix length: the `direct` rules in one
-  document may not cover more than a quarter of the IPv4 address space —
+  document, including nested predicates and IPv4 entries in referenced inline sets,
+  may not cover more than a quarter of the IPv4 address space. Use positive
+  address ranges for direct rules because inverted CIDRs do not provide a
+  positive coverage bound. This uses
   the same line `bypass_address` draws, so a country list (well under 2%) is
   untouched. To send everything direct, use the VPN switch; a fetched document
   does not get to operate it. `proxy` and `block` catch-alls are still
@@ -210,14 +234,24 @@ before you point kitewrt at it.
 | `"protocol": [...]` | Sniffed L7 protocol. | `["tls", "http", "quic"]` |
 | `"rule_set": [...]` | A named rule-set you declare yourself (see [Rule-sets](#rule-sets)). | `["my-geoip"]` |
 
-Also accepted, and rarely useful on a router: `source_ip_cidr`,
-`source_ip_is_private`, `source_port`, `process_name`, `package_name`,
-`clash_mode`. Together with the table above that is the complete list — see
-[Nothing else is accepted](#nothing-else-is-accepted).
+Additional native fields depend on the kind of rule and action:
 
-A rule with two matchers (say `domain_suffix` AND `port`) matches when **all**
-of them match — sing-box rule fields are AND'd within a rule, and the multiple
-values inside one field are OR'd.
+| Use | Fields |
+| --- | --- |
+| Rule structure | `type`, `mode`, `rules`, `invert`, `action`, `outbound` |
+| Connection identity | `inbound`, `ip_version`, `auth_user`, `client`, `user`, `user_id`, `clash_mode`, `preferred_by` |
+| Source and interface | `source_ip_cidr`, `source_ip_is_private`, `source_port`, `source_port_range`, `source_mac_address`, `source_hostname`, `interface_address`, `network_interface_address`, `default_interface_address`, `rule_set_ip_cidr_match_source` |
+| Process, package and network metadata | `process_name`, `process_path`, `process_path_regex`, `package_name`, `package_name_regex`, `network_type`, `network_is_expensive`, `network_is_constrained`, `wifi_ssid`, `wifi_bssid` |
+| Headless DNS predicates | `query_type` |
+| Sniff, resolve and reject actions | `sniffer`, `timeout`, `server`, `strategy`, `disable_cache`, `disable_optimistic_cache`, `rewrite_ttl`, `method`, `no_drop` |
+| Route options | `network_strategy`, `fallback_delay`, `udp_disable_domain_unmapping`, `udp_connect`, `udp_timeout`, `tls_fragment`, `tls_fragment_fallback_delay`, `tls_record_fragment` |
+
+See the [sing-box route rule specification](https://sing-box.sagernet.org/configuration/route/rule/)
+for field semantics. A router may lack process, package or interface metadata for
+forwarded LAN traffic. Removed GeoIP/Geosite matcher fields require modern rule-sets.
+
+sing-box groups related fields in a default rule. Use explicit logical
+rules for a Boolean combination that differs from its native match groups.
 
 ## Rule-sets
 
@@ -249,7 +283,13 @@ Public `.srs` rule-sets exist for many countries/categories (e.g. SagerNet's
 `sing-geoip` / `sing-geosite` rule-set branches) — kitewrt neither ships nor
 endorses any particular set; the URL and choice are entirely yours.
 
-A rule-set definition may carry `tag`, `type`, `format`, `url` (remote),
+For a native inline set, put match-only rules under
+`{"type":"inline","tag":"sites","rules":[{"domain_suffix":["example.org"]}]}`.
+Inline sets accept default or logical headless rules, through the same depth
+limit of 64. DNS mirrors logical domains only when the whole expression can
+be evaluated at lookup time.
+
+A file-backed rule-set definition may carry `tag`, `type`, `format`, `url` (remote),
 `path` (local — see below), `download_detour` and `update_interval` — and
 nothing else. The optional `download_detour` sets the first path KiteWrt tries.
 Use `"proxy"` to try the selector first, or `"direct"` (the default) for a direct
@@ -350,7 +390,7 @@ single `hash:net` match whose cost is flat in the number of entries (measured: 8
 about 340 KB and one rule. (An earlier design named sing-box rule-sets instead
 and expanded them into one kernel route per prefix; at 21,619 routes it took a
 real router down.) Generate the list from whatever source you like and paste it
-in; the fetch limit is 1 MiB, which is roughly 40,000 entries.
+in; the routing-document limit is 1 MiB, which is roughly 40,000 entries.
 
 **The hard ceiling is 65,536 networks**, and going past it is a parse error on
 the document you just pasted, not a silent degrade — the validator refuses it
@@ -418,7 +458,7 @@ Anywhere that returns the JSON over HTTPS as plain text:
 - A self-hosted file
 - A static-site CDN
 
-The fetch must complete in under 30 seconds and the body must be under 1 MiB —
+Rule documents use a 1 MiB download limit; standalone rule-set downloads allow up to 32 MiB. The fetch must complete in under 30 seconds —
 that's plenty for thousands of rules in practice.
 
 ## Migrating from xray rules

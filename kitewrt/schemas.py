@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
-from kitewrt.state import Data, redact_state_dict
+from kitewrt.state import Data, RuleSetOutbound, redact_state_dict
 from kitewrt.vless import NODE_SCHEMES, unwrap_subscription_uri
 
 MAX_LABEL_LEN = 100
@@ -131,6 +131,7 @@ class RulesURLReq(BaseModel):
     """`url` of null/"" → clear and fall back to bundled default rules."""
 
     url: str | None = Field(default=None, max_length=MAX_RULES_URL_LEN)
+    rule_set_outbound: RuleSetOutbound | None = None
 
     @field_validator("url")
     @classmethod
