@@ -558,3 +558,19 @@ def test_vless_sing_mux_requires_explicit_protocol():
     ob = build_vless_outbound(parse_link(uri + "mux=h2mux"), "node")
     assert ob["multiplex"] == {"enabled": True, "protocol": "h2mux", "max_streams": 8}
     assert ob["flow"] == "xtls-rprx-vision"
+
+
+def test_ss_mux_requires_named_protocol_without_plugin():
+    from kitewrt.singbox.outbound import build_shadowsocks_outbound
+    from kitewrt.vless import parse_shadowsocks_link
+
+    uri = "ss://2022-blake3-aes-256-gcm:example@node.example:50000/?"
+    for query in ("mux=1", "mux=h2mux&plugin=obfs-local", ""):
+        node = parse_shadowsocks_link(uri + query)
+        assert "multiplex" not in build_shadowsocks_outbound(node, "node")
+    node = parse_shadowsocks_link(uri + "mux=h2mux")
+    assert build_shadowsocks_outbound(node, "node")["multiplex"] == {
+        "enabled": True,
+        "protocol": "h2mux",
+        "max_streams": 8,
+    }

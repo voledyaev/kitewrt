@@ -29,6 +29,13 @@ def outbound_tag(subscription_id: str, server_id: str) -> str:
     return f"{subscription_id}/{server_id}"
 
 
+def _apply_mux(out: dict[str, Any], params: dict[str, str]) -> None:
+    # Boolean Xray mux is a different wire protocol.
+    protocol = params.get("mux")
+    if protocol in ("h2mux", "smux", "yamux"):
+        out["multiplex"] = {"enabled": True, "protocol": protocol, "max_streams": 8}
+
+
 def build_vless_outbound(srv: Server, tag: str) -> dict[str, Any]:
     """Build a sing-box `vless` outbound for `srv` under `tag`."""
     p = srv.params
@@ -48,10 +55,8 @@ def build_vless_outbound(srv: Server, tag: str) -> dict[str, Any]:
     if (flow := p.get("flow")) and transport is None:
         out["flow"] = flow
 
-    # An explicit sing-mux opt-in only. Xray's mux=1 is a different wire protocol.
-    protocol = p.get("mux")
-    if transport is None and protocol in ("h2mux", "smux", "yamux"):
-        out["multiplex"] = {"enabled": True, "protocol": protocol, "max_streams": 8}
+    if transport is None:
+        _apply_mux(out, p)
 
     security = p.get("security") or "none"
     if security == "reality":
@@ -197,6 +202,8 @@ def build_shadowsocks_outbound(srv: Server, tag: str) -> dict[str, Any]:
         out["plugin"] = name
         if opts:
             out["plugin_opts"] = opts
+    else:
+        _apply_mux(out, srv.params)
     return out
 
 

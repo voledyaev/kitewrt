@@ -266,3 +266,9 @@ The `tag` is composite (`subscription-id/server-id`) so two subscriptions can
 hold the same `host:port` without colliding — it's also the value kitewrt PUTs to
 the Clash API selector to switch servers live. See [ARCHITECTURE.md](../ARCHITECTURE.md)
 for the selector / live-switch mechanism.
+
+### Optional Shadowsocks multiplexing
+
+A Shadowsocks URI without a plugin can opt into sing-box multiplexing
+with `/?mux=h2mux`, `/?mux=smux` or `/?mux=yamux`. The inbound must
+support the selected protocol. Boolean mux flags are ignored.
