@@ -46,6 +46,7 @@ vless://<UUID>@<HOST>:<PORT>?<query>#<fragment>
 | `security` | `reality` | yes | Other values: `tls`, `none` |
 | `type` | `tcp` | yes | Other: `ws`, `grpc`, `xhttp` |
 | `flow` | `xtls-rprx-vision` | for reality | Empty for non-reality |
+| `mux` | `h2mux`, `smux`, `yamux` | optional | Opt into sing-box multiplex on TCP with up to eight streams per carrier. Enable multiplex support on the inbound first. Boolean Xray Mux values are ignored. |
 | `sni` | `www.example.com` | for reality/tls | Server Name Indication / handshake host |
 | `pbk` | `9Y-_jCI3Z1x6...` | for reality | Reality public key |
 | `sid` | `0123456789abcdef` | for reality | Reality short ID |

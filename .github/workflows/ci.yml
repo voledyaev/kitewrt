@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 10
     # Keep in sync with installer/steps.py:SINGBOX_VERSION.
     env:
-      SINGBOX_VERSION: '1.14.7'
+      SINGBOX_VERSION: '1.14.9'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

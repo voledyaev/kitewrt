@@ -381,3 +381,16 @@ def test_shared_vmess_or_plugin_address_excludes_even_a_dedicated_alias():
             },
         )
         assert not bypass_endpoints(snap)
+
+
+def test_reject_before_endpoint_bypass_and_dns(tmp_path):
+    snap = _state(tmp_path, ["a.example", "1.2.3.4"], {"a.example": "5.5.5.5"}).snapshot()
+    snap.rules = [
+        {"domain_suffix": ["blocked.example"], "action": "reject", "method": "drop"},
+        {"ip_cidr": ["5.5.5.0/24", "2001:db8::/32"], "action": "reject"},
+    ]
+    assert endpoints.server_addresses(snap) == ["1.2.3.4/32"]
+    dns = build_config(snap)["dns"]["rules"]
+    assert {"domain_suffix": ["blocked.example"], "action": "reject"} in dns
+    snap.rules[0]["port"] = 443
+    assert not any(r.get("action") == "reject" for r in build_config(snap)["dns"]["rules"])

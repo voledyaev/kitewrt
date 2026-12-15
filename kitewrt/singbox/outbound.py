@@ -48,6 +48,11 @@ def build_vless_outbound(srv: Server, tag: str) -> dict[str, Any]:
     if (flow := p.get("flow")) and transport is None:
         out["flow"] = flow
 
+    # An explicit sing-mux opt-in only. Xray's mux=1 is a different wire protocol.
+    protocol = p.get("mux")
+    if transport is None and protocol in ("h2mux", "smux", "yamux"):
+        out["multiplex"] = {"enabled": True, "protocol": protocol, "max_streams": 8}
+
     security = p.get("security") or "none"
     if security == "reality":
         # Reality has no plaintext SNI of its own — the handshake needs a real

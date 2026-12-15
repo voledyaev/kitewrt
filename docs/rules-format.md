@@ -67,6 +67,13 @@ final → the proxy selector                        ← anything unmatched is pr
 
 So you don't need to add the sniff/DNS-hijack/private-direct rules yourself —
 just the destinations you want to force `direct`, `block`, or back to `proxy`.
+A first `action: reject` rule made entirely of domain, suffix, keyword or regex
+conditions also rejects matching client DNS queries. A port or network condition
+keeps the rejection at connection time. Explicit top-level `ip_cidr` denies
+remove matching server addresses from automatic LAN bypass so sing-box can
+evaluate the rules in order. Keep any manual firewall bypass disjoint from
+denied destinations.
+
 When you set **no** rules at all, the default is a plain full tunnel: private/LAN
 → `direct`, everything else → proxy. kitewrt ships **no** geo data — any geo
 split is something you add (see [Rule-sets](#rule-sets)).

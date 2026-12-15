@@ -79,12 +79,12 @@ SINGBOX_INIT = "/etc/init.d/singbox"
 # the data plane binary is linked, so it wants its own proving run, not a
 # drive-by during a version bump.
 #
-# Target: sing-box 1.14.7. 1.14.2 was checked on the
+# Target: sing-box 1.14.9. 1.14.2 was checked on the
 # Flint 2 (aarch64, musl, GL.iNet 4.11 / OpenWrt 21.02): the generated config
 # passes `sing-box check` with no deprecation warnings and carries traffic.
 # 1.14 needed two config changes (no `independent_cache`; no address-filter
 # rule-sets in DNS rules — see kitewrt.rulesets.classify).
-SINGBOX_VERSION = "1.14.7"
+SINGBOX_VERSION = "1.14.9"
 SINGBOX_URL_TMPL = (
     "https://github.com/SagerNet/sing-box/releases/download/"
     "v{ver}/sing-box-{ver}-linux-{goarch}.tar.gz"
@@ -94,9 +94,9 @@ SINGBOX_URL_TMPL = (
 # exists because the ISP blocks GitHub), so verify before trusting it. Arches
 # without a pinned hash are installed with a warning rather than blocked.
 SINGBOX_SHA256 = {
-    "arm64": "281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a",
-    "amd64": "f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a",
-    "armv7": "3695bf5b0aad5479743337f300fe561c4334ea185ba83d4ac7579422386143d6",
+    "arm64": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
+    "amd64": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
+    "armv7": "10c9e594182f92185281fd7c860d50541ccbff7c2b95bfb141e7c006ab8a3cba",
 }
 
 

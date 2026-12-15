@@ -119,6 +119,26 @@ def bypass_endpoints(snap: Data) -> dict[str, str]:
                 shared_ips.add(ip)
             else:
                 result[srv.host] = ip
+    # An automatic /32 exemption must never short-circuit a user IP deny.
+    # Remove it from DNS, the TPROXY rule and the kernel set together. Leave
+    # final decisions (including order and port qualifiers) to sing-box.
+    if result:
+        candidates = {ipaddress.IPv4Address(ip) for ip in result.values()}
+        for rule in snap.rules:
+            if rule.get("action") != "reject" and rule.get("outbound") != "block":
+                continue
+            ranges = rule.get("ip_cidr", [])
+            if not ranges:
+                continue
+            matched = set()
+            for cidr in ranges if isinstance(ranges, list) else [ranges]:
+                try:
+                    network = ipaddress.ip_network(cidr, strict=False)
+                except (ValueError, TypeError):
+                    return {}  # Candidate validation will report the malformed prefix.
+                matched.update(ip for ip in candidates if ip in network)
+            denied = candidates - matched if rule.get("invert") else matched
+            shared_ips.update(str(ip) for ip in denied)
     return {host: ip for host, ip in result.items() if ip not in shared_ips}
 
 

@@ -547,3 +547,14 @@ def test_parse_subscription_mixed_protocols():
     ).encode()
     servers = parse_subscription(body)
     assert sorted(s.type for s in servers) == ["shadowsocks", "trojan", "tuic", "vless"]
+
+
+def test_vless_sing_mux_requires_explicit_protocol():
+    from kitewrt.singbox.outbound import build_vless_outbound
+
+    uri = "vless://test@node.example:443?type=tcp&flow=xtls-rprx-vision&"
+    for query in ("mux=1", "mux=unknown", "mux=0"):
+        assert "multiplex" not in build_vless_outbound(parse_link(uri + query), "node")
+    ob = build_vless_outbound(parse_link(uri + "mux=h2mux"), "node")
+    assert ob["multiplex"] == {"enabled": True, "protocol": "h2mux", "max_streams": 8}
+    assert ob["flow"] == "xtls-rprx-vision"

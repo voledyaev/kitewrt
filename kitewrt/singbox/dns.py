@@ -144,7 +144,19 @@ def _dns_rules_from_routes(
         out.append({**address_match, "server": DNS_FAKE})
         out.append({**matcher, "server": DNS_PROXY})
 
-    for rule in rules:
+    for index, rule in enumerate(rules):
+        # A leading, unconditional name deny is also definitive at DNS time.
+        # Never broaden a port-, network-, or IP-qualified rule into a DNS ban.
+        if index == 0 and rule.get("action") == "reject":
+            scope = {k: v for k, v in rule.items() if k not in {"action", "method", "no_drop"}}
+            if scope and set(scope) <= {
+                "domain",
+                "domain_suffix",
+                "domain_regex",
+                "domain_keyword",
+            }:
+                out.append({**scope, "action": "reject"})
+                continue
         outbound = rule.get("outbound")
         if outbound == "direct":
             server = DNS_DIRECT
@@ -279,7 +291,7 @@ def build_dns(
     # foreign queries fall past this to `final` (DoH over the proxy).
     rules.append({"query_type": ["A", "AAAA"], "server": DNS_FAKE})
     for rule in rules:
-        if rule["server"] == DNS_FAKE:
+        if rule.get("server") == DNS_FAKE:
             rule["rewrite_ttl"] = 0
 
     # A client dialling its own VPN needs the exact address the firewall
