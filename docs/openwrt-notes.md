@@ -360,6 +360,23 @@ the outbound's `server` (TLS `server_name` stays the hostname). An address is
 replaced only when it is no longer among the answers, so round-robin DNS does
 not restart sing-box. `dns-bootstrap` remains for a host never resolved yet.
 
+The resolver refreshes the cache every 30 minutes. While the VPN is on,
+a change to the selected host requests an apply immediately. Other changes
+wait for a test or selection that needs the new address, a real configuration
+reload or the next start. An unchanged scheduled subscription refresh only
+updates its timestamp. Manual refresh still requests an apply for the selected
+subscription. A delay test whose target changed cannot authorize a switch.
+
+Until a reload, LAN DNS and both direct-routing exceptions use the same
+addresses as the running proxy. A separate LAN client may therefore see a
+previous address for an idle node. If that IP now belongs to a known shared
+edge, KiteWrt requests an immediate update. Otherwise the first obsolete
+dedicated /32 starts a shared timer. The first successful refresh tick after
+23½ hours requests an apply, normally within a day. Further rotations and
+live selections do not extend the timer. It clears if all exempt addresses
+return. DNS failure alone keeps the last good address. With the VPN off,
+refreshes update only the cache.
+
 ## QUIC
 
 QUIC/HTTP3 (UDP/443) flows through the tunnel. The capture TPROXYs UDP as well

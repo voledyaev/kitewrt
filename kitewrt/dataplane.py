@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from kitewrt import diag, divert, egress_guard, killswitch, rulesets
-from kitewrt.endpoints import server_addresses
+from kitewrt.endpoints import InstalledEndpoints
 from kitewrt.rules import parse_singbox_rules
 from kitewrt.rulesets import ensure_present
 from kitewrt.singbox.clash import ClashClient, ClashError
@@ -118,7 +118,9 @@ class DataPlane(Protocol):
 
     async def apply(self, snap: Data) -> tuple[bool, str]: ...
 
-    async def ensure_materialized(self, snap: Data) -> tuple[bool, str]: ...
+    async def ensure_materialized(
+        self, snap: Data, *, required_hosts: set[str] | None = None
+    ) -> tuple[bool, str]: ...
 
 
 async def _probe_selected_exit(clash: ClashClient, target: str) -> bool:
@@ -261,6 +263,8 @@ class SingBoxDataPlane:
         # Structural fingerprint of the last-written config (servers/rules/dns,
         # excluding the selection). None until the first apply.
         self._last_key: str | None = None
+        self._installed: InstalledEndpoints | None = None
+        self._staging: InstalledEndpoints | None = None
         # Whether we've attempted the one-time startup seed of _last_key from
         # the on-disk config (see apply). Distinguishes "never applied" (seed
         # OK) from "_last_key reset to None after a failed reload" (must NOT
@@ -300,20 +304,12 @@ class SingBoxDataPlane:
             )
         if active_tag(snap) is None:
             return False, _MISSING_NODE_MSG
-        # Refresh the bypass list before anything installs the capture: it is
-        # rebuilt from this on every ensure_capture(), including the watchdog's.
-        # The rules' bypass list plus the VPN servers themselves — see
-        # endpoints.server_addresses for why a device's own tunnel to one of
-        # them should not ride inside ours.
-        self._service.set_bypass(
-            list(dict.fromkeys([*snap.rules_bypass_address, *server_addresses(snap)]))
-        )
-        cfg = self._build(snap)
-        key = _structural_key(cfg)
-        target = selector_default(snap)
-
         # vpn-on. Either reload (structural change / not running) or switch live.
         running = await self._service.is_running()
+        snap = self._current_snapshot(snap)
+        if not snap.vpn_on or active_tag(snap) is None:
+            return False, "VPN intent changed before configuration apply"
+        target = selector_default(snap)
         # First apply after a daemon (re)start: seed the key from the config
         # already on disk so an unchanged structure doesn't trigger a needless
         # reload (process restart + the fail-closed window). At startup the
@@ -325,22 +321,34 @@ class SingBoxDataPlane:
             if running and self._last_key is None:
                 self._last_key = self._disk_key()
 
-        if self._last_key != key or not running:
-            # _reload re-asserts the selector to `target` in the restart's
-            # `after` hook (a reload restores the selector from cache_file,
-            # which can be a stale `direct`; re-asserting before the restart
-            # reports success keeps the VPN from coming back up routing direct).
-            ok, msg = await self._reload(cfg, key, target)
-            if not ok:
-                return ok, msg
-        else:
+        # DNS refresh persists standby IPs without queuing an apply. A
+        # later no-op apply (or selecting an unchanged node) must not turn
+        # that deferred work into a restart either.
+        live = self._installed.for_comparison(snap) if self._installed and running else snap
+        cfg = self._build(live)
+        key = _structural_key(cfg)
+        reload_needed = self._last_key != key or not running
+        if not reload_needed:
+            # A matching disk key on startup already identifies the live
+            # generation. Track it before yielding to a concurrent DNS tick.
+            if self._installed is None:
+                self._installed = InstalledEndpoints(live)
             try:
                 await self._clash.select(self._selector, target)
             except ClashError as exc:
                 logger.warning("clash select failed (%s); falling back to reload", exc)
-                ok, msg = await self._reload(cfg, key, target)
-                if not ok:
-                    return ok, msg
+                reload_needed = True
+
+        if reload_needed:
+            # A real reload can pick up all cached addresses at once.
+            if live is not snap:
+                cfg = self._build(snap)
+                key = _structural_key(cfg)
+            ok, msg = await self._reload(cfg, key, target, source=snap)
+            if not ok:
+                return ok, msg
+        elif self._installed is not None:
+            self._adopt_endpoints(live, self._installed)
 
         # Assert the capture on EVERY vpn-on apply, not just when we restarted
         # sing-box. Nothing else installs it: on a reboot procd starts sing-box
@@ -364,7 +372,10 @@ class SingBoxDataPlane:
         if (
             not current.vpn_on
             or active_tag(current) is None
-            or (self._state is not None and _structural_key(self._build(current)) != key)
+            or (
+                self._state is not None
+                and not self._matches(current, self._installed, self._last_key)
+            )
         ):
             return False, "settings changed before exit verification; retry current state"
         # This generation is eligible for health-based recovery even if its
@@ -380,6 +391,24 @@ class SingBoxDataPlane:
             return await _release_ready_guards(
                 self._state, self._clash, self._selector, self._service.ensure_capture, revision
             )
+
+    def bypass_refresh_due(self, snap: Data) -> bool:
+        if not snap.vpn_on:
+            return False
+        return any(
+            generation is not None and generation.refresh_due(snap)
+            for generation in (self._installed, self._staging)
+        )
+
+    def _adopt_endpoints(self, snap: Data, pins: InstalledEndpoints) -> None:
+        # Only after successful promotion/selection, before any capture check.
+        # Never give the watchdog a rejected candidate's bypass list.
+        self._installed = pins
+        nets = [f"{ip}/32" for ip in sorted(pins.exemptions)]
+        self._service.set_bypass(list(dict.fromkeys([*snap.rules_bypass_address, *nets])))
+
+    def _matches(self, snap: Data, pins: InstalledEndpoints | None, key: str | None) -> bool:
+        return _structural_key(self._build(pins.for_comparison(snap) if pins else snap)) == key
 
     def _build(self, snap: Data) -> dict[str, Any]:
         """The config for `snap`, with remote rule-sets made local — and their
@@ -400,29 +429,42 @@ class SingBoxDataPlane:
             )
         return build_config(snap, ruleset_dir=self._ruleset_dir, ruleset_kinds=kinds)
 
-    async def ensure_materialized(self, snap: Data) -> tuple[bool, str]:
+    async def ensure_materialized(
+        self, snap: Data, *, required_hosts: set[str] | None = None
+    ) -> tuple[bool, str]:
         """Materialize configured outbounds while On for per-node delay tests."""
         async with self._operation_lock():
-            return await self._materialize_locked(self._current_snapshot(snap))
+            return await self._materialize_locked(self._current_snapshot(snap), required_hosts)
 
-    async def _materialize_locked(self, snap: Data) -> tuple[bool, str]:
+    async def _materialize_locked(
+        self, snap: Data, required_hosts: set[str] | None
+    ) -> tuple[bool, str]:
         # is_running may await a control request while a user changes settings.
         # The supplied route snapshot is not authoritative after that await.
         running = await self._service.is_running()
         snap = self._current_snapshot(snap)
         if not snap.vpn_on:
             return False, "Turn the VPN on to test servers"
-        cfg = self._build(snap)
+        # A preflight for one node need not restart unrelated idle nodes.
+        live = (
+            self._installed.for_comparison(snap, required_hosts)
+            if self._installed and running and required_hosts is not None
+            else snap
+        )
+        cfg = self._build(live)
         key = _structural_key(cfg)
         if running and self._disk_key() == key:
-            return True, ""  # running config already has every outbound
+            return True, ""  # running config already has the required outbounds
+        if live is not snap:
+            cfg = self._build(snap)
+            key = _structural_key(cfg)
         # _reload re-asserts the selector (selector_default) in the restart's
         # `after` hook.
         if self._service.capture_enabled:
             ok, msg = await self._service.prepare_on()
             if not ok:
                 return False, msg
-        ok, msg = await self._reload(cfg, key, selector_default(snap))
+        ok, msg = await self._reload(cfg, key, selector_default(snap), source=snap)
         if not ok:
             return False, msg
         # A fresh restart registers the selector (and answers /version) a beat
@@ -435,7 +477,9 @@ class SingBoxDataPlane:
         # Tests of an alternative node run on the router. Materializing it
         # does not authorize LAN access, including during an outage.
         current = self._current_snapshot(snap)
-        if active_tag(current) is not None and _structural_key(self._build(current)) == key:
+        if active_tag(current) is not None and self._matches(
+            current, self._installed, self._last_key
+        ):
             self._service.config_ready = True
             await self._finish_ready()
         return True, ""
@@ -561,7 +605,9 @@ class SingBoxDataPlane:
             return desired
         raise ValueError("previous config has no confirmed proxy rollback target")
 
-    async def _reload(self, cfg: dict[str, Any], key: str, target: str) -> tuple[bool, str]:
+    async def _reload(
+        self, cfg: dict[str, Any], key: str, target: str, *, source: Data | None = None
+    ) -> tuple[bool, str]:
         """Serialising wrapper — see `_reload_locked` for what it does.
 
         Reachable from two places that do not know about each other: the apply
@@ -580,7 +626,16 @@ class SingBoxDataPlane:
                 cfg = self._build(current)
                 key = _structural_key(cfg)
                 target = selector_default(current)
-            return await self._reload_locked(cfg, key, target)
+                source = current
+            pins = InstalledEndpoints(source) if source is not None else None
+            self._staging = pins
+            try:
+                ok, msg = await self._reload_locked(cfg, key, target)
+                if ok and source is not None and pins is not None:
+                    self._adopt_endpoints(source, pins)
+                return ok, msg
+            finally:
+                self._staging = None
 
     async def _reload_locked(self, cfg: dict[str, Any], key: str, target: str) -> tuple[bool, str]:
         """Stage → validate → promote → restart, with rollback.
@@ -612,8 +667,7 @@ class SingBoxDataPlane:
             return False, f"config rejected: {msg}"
 
         if self._state is not None:
-            current = self._build(self._state.snapshot())
-            if _structural_key(current) != key:
+            if not self._matches(self._state.snapshot(), self._staging, key):
                 staging.unlink(missing_ok=True)
                 return False, "settings changed during config validation; retry with current state"
             try:
@@ -644,7 +698,9 @@ class SingBoxDataPlane:
                 return False, f"backup config failed: {exc}"
         # Reading the previous selector can itself await the controller. A
         # newer structural intent must not be overwritten after that wait.
-        if self._state is not None and _structural_key(self._build(self._state.snapshot())) != key:
+        if self._state is not None and not self._matches(
+            self._state.snapshot(), self._staging, key
+        ):
             staging.unlink(missing_ok=True)
             return False, "settings changed while preparing rollback; retry current state"
         try:

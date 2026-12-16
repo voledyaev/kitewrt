@@ -16,7 +16,7 @@ import pytest
 from kitewrt.api import create_app
 from kitewrt.autoselect import pick_fastest, rank_by_delay
 from kitewrt.deps import get_clash, get_dataplane
-from kitewrt.state import State
+from kitewrt.state import ResolvedEndpoint, State
 from kitewrt.vless import Server
 
 
@@ -116,9 +116,11 @@ class FakeDataPlane:
     def __init__(self, result: tuple[bool, str] = (True, "")):
         self.result = result
         self.ensured = 0
+        self.required_hosts = None
 
-    async def ensure_materialized(self, snap):
+    async def ensure_materialized(self, snap, *, required_hosts=None):
         self.ensured += 1
+        self.required_hosts = required_hosts
         return self.result
 
 
@@ -198,6 +200,7 @@ async def test_auto_select_materializes_before_testing(tmp_path):
         r = await c.post(f"/api/subscriptions/{sub_id}/auto-select")
     assert r.status_code == 200, r.text
     assert dp.ensured == 1  # materialized first
+    assert dp.required_hosts == {"h0.example", "h1.example"}
     assert r.json()["active_server"]["server_id"] == ids[1]
 
 
@@ -308,6 +311,36 @@ async def _seed_on(state: State, n: int = 2) -> tuple[str, list[str]]:
 
     await state.update(on)
     return sub_id, ids
+
+
+@pytest.mark.parametrize("auto", [False, True])
+async def test_changed_standby_ip_cannot_inherit_a_successful_delay_test(tmp_path, auto):
+    state = State(tmp_path / "s.json")
+    sub_id, ids = await _seed_on(state)
+    pipeline = FakePipeline()
+
+    async def move(ip):
+        await state.update(
+            lambda d: d.endpoints.update({"h1.example": ResolvedEndpoint(ip=ip, at="t")})
+        )
+
+    class MovingClash:
+        async def delay(self, name, **kwargs):
+            if name == f"{sub_id}/{ids[1]}":
+                await move("8.8.4.4")
+                return 10
+            return 100
+
+    await move("8.8.8.8")
+    async with _client(state, pipeline, MovingClash(), FakeDataPlane()) as c:
+        if auto:
+            r = await c.post(f"/api/subscriptions/{sub_id}/auto-select")
+        else:
+            r = await c.post("/api/server", json={"subscription_id": sub_id, "server_id": ids[1]})
+    assert r.status_code == 409
+    assert state.snapshot().active_server.server_id == ids[0]
+    assert ids[1] not in state.snapshot().pings
+    assert pipeline.signals == 0
 
 
 async def test_switch_to_a_dead_node_is_refused_and_keeps_the_current_one(tmp_path):

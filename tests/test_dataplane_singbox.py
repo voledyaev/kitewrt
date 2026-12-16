@@ -7,13 +7,27 @@ and a fake ClashClient (records selects). No router, no sing-box.
 from __future__ import annotations
 
 import asyncio
+import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from kitewrt import endpoints
+from kitewrt.api import _endpoint_refresh_pump
+from kitewrt.apply import ApplyPipeline
 from kitewrt.dataplane import SingBoxDataPlane, _structural_key, reassert_selector
+from kitewrt.routes.server import _preflight
 from kitewrt.singbox.clash import ClashError
 from kitewrt.singbox.config import build_config
 from kitewrt.singbox.service import SingBoxService
-from kitewrt.state import ActiveServerRef, Data, DnsState, Subscription, now_iso
+from kitewrt.state import (
+    ActiveServerRef,
+    Data,
+    DnsState,
+    ResolvedEndpoint,
+    State,
+    Subscription,
+    now_iso,
+)
 from kitewrt.vless import Server
 
 _ECHO = object()
@@ -179,8 +193,6 @@ def _data(servers=None, *, vpn_on=True, active=True, rules=None) -> Data:
 def _seed_disk(tmp_path, snap) -> None:
     """Put the config sing-box is "running" on disk, so an off-apply sees an
     unchanged structure and takes its live path (no config rewrite)."""
-    import json
-
     (tmp_path / "config.json").write_text(json.dumps(build_config(snap)))
 
 
@@ -205,6 +217,198 @@ async def test_first_apply_reloads_and_writes_config(tmp_path):
     # could otherwise restore a stale choice over the config default).
     assert clash.selects == [("select", "sub-1/de-dp-01.com:8443")]
     assert (tmp_path / "config.json").is_file()
+
+
+def _endpoint_state(tmp_path, monkeypatch, *, active=False, vpn_on=True):
+    named = _server("node.example.net")
+    snap = _data([_server("1.1.1.1"), _server("1.1.1.1", port=443)], vpn_on=vpn_on)
+    snap.subscriptions.append(
+        Subscription(id="other", label="B", source="x", fetched_at="t", servers=[named])
+    )
+    ref = ActiveServerRef(subscription_id="other", server_id=named.id)
+    if active:
+        snap.active_server = ref
+    snap.endpoints[named.host] = ResolvedEndpoint(ip="8.8.8.8", at=now_iso())
+    path = tmp_path / "state.json"
+    path.write_text(snap.model_dump_json())
+    state = State(path)
+    svc, clash = FakeService(), FakeClash()
+    plane = SingBoxDataPlane(svc, clash, config_path=tmp_path / "config.json", state=state)
+    monkeypatch.setattr(
+        "kitewrt.dataplane._release_ready_guards", AsyncMock(return_value=(True, ""))
+    )
+    return state, svc, clash, plane, ref
+
+
+def _assert_pinned(path, svc, ip):
+    """Dial address, LAN DNS, direct route and kernel exemptions move together."""
+    cfg = json.loads(path.read_bytes())
+    node = next(o for o in cfg["outbounds"] if o["tag"] == "other/node.example.net:8443")
+    assert node["server"] == ip
+    hosts = next(s for s in cfg["dns"]["servers"] if s["type"] == "hosts")
+    assert hosts["predefined"] == {"node.example.net": ip}
+    assert set(svc.bypass) == {"1.1.1.1/32", f"{ip}/32"}
+    assert any(
+        r.get("outbound") == "direct" and set(r.get("ip_cidr", [])) == set(svc.bypass)
+        for r in cfg["route"]["rules"]
+    )
+
+
+async def _pump_once(monkeypatch, state, plane, ip, pipeline):
+    monkeypatch.setattr(endpoints, "resolve", AsyncMock(return_value=([ip], "test")))
+    # Stop the actual refresh pump at its first wait, after the commit.
+    kick = asyncio.Event()
+    monkeypatch.setattr(kick, "wait", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(_endpoint_refresh_pump(state, pipeline, None, kick, plane), 2)
+
+
+async def _refresh_tick(monkeypatch, state, plane, ip):
+    pipeline = ApplyPipeline(state, plane)
+    signal = Mock(wraps=pipeline.signal)
+    monkeypatch.setattr(pipeline, "signal", signal)
+    done = asyncio.Event()
+    state.add_listener(lambda d: done.set() if d.last_apply and not d.applying else None)
+    await pipeline.start()
+    try:
+        await _pump_once(monkeypatch, state, plane, ip, pipeline)
+        if signal.called:
+            await asyncio.wait_for(done.wait(), 2)
+    finally:
+        await pipeline.stop()
+
+    return signal
+
+
+@pytest.mark.parametrize("active,vpn_on", [(False, True), (True, True), (True, False)])
+async def test_endpoint_refresh_only_restarts_for_the_live_node(
+    tmp_path, monkeypatch, active, vpn_on
+):
+    state, svc, clash, plane, _ = _endpoint_state(
+        tmp_path, monkeypatch, active=active, vpn_on=vpn_on
+    )
+    if vpn_on:
+        assert (await plane.apply(state.snapshot()))[0]
+    svc.reloads = 0
+    clash.selects.clear()
+    revision = state.egress_revision
+    signal = await _refresh_tick(monkeypatch, state, plane, "8.8.4.4")
+    snap = state.snapshot()
+    assert snap.endpoints["node.example.net"].ip == "8.8.4.4"
+    assert not snap.applying
+    if active and vpn_on:
+        signal.assert_called_once()
+        assert snap.last_apply.ok and svc.reloads == 1
+        _assert_pinned(tmp_path / "config.json", svc, "8.8.4.4")
+    else:
+        assert svc.reloads == svc.stops == 0 and not clash.selects
+        signal.assert_not_called()
+        if vpn_on:
+            assert state.egress_revision == revision
+
+
+async def test_standby_cdn_moving_onto_a_bypassed_ip_revokes_the_exemption(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch)
+    await state.update(lambda d: d.subscriptions[1].servers[0].params.update(type="ws"))
+    assert (await plane.apply(state.snapshot()))[0]
+    assert svc.bypass == ["1.1.1.1/32"]
+    signal = await _refresh_tick(monkeypatch, state, plane, "1.1.1.1")
+    signal.assert_called_once()
+    assert state.snapshot().last_apply.ok
+    assert not svc.bypass
+    cfg = json.loads((tmp_path / "config.json").read_bytes())
+    assert not any(
+        r.get("outbound") == "direct" and "1.1.1.1/32" in r.get("ip_cidr", [])
+        for r in cfg["route"]["rules"]
+    )
+
+
+async def test_cdn_conflict_during_initial_validation_queues_a_retry(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch)
+    await state.update(lambda d: d.subscriptions[1].servers[0].params.update(type="ws"))
+    pipeline = Mock()
+
+    async def change_during_validation(path):
+        await _pump_once(monkeypatch, state, plane, "1.1.1.1", pipeline)
+        return True, ""
+
+    with monkeypatch.context() as startup:
+        startup.setattr(svc, "check_config", change_during_validation)
+        assert not (await plane.apply(state.snapshot()))[0]
+    pipeline.signal.assert_called_once()
+    assert state.snapshot().applying and not svc.running
+    assert (await plane.apply(state.snapshot()))[0]
+    assert svc.running and not svc.bypass
+
+
+async def test_retired_bypass_expires_even_with_dns_churn_and_live_apply(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(endpoints, "monotonic", clock)
+    assert (await plane.apply(state.snapshot()))[0]
+    svc.reloads = 0
+    (await _refresh_tick(monkeypatch, state, plane, "8.8.4.4")).assert_not_called()
+    clock.return_value += endpoints.MAX_STALE_BYPASS_S - 1
+    (await _refresh_tick(monkeypatch, state, plane, "9.9.9.9")).assert_not_called()
+    assert (await plane.apply(state.snapshot()))[0]
+    assert svc.reloads == 0
+    _assert_pinned(tmp_path / "config.json", svc, "8.8.8.8")
+
+    # Even a tick without a new answer must retire the obsolete exemption.
+    clock.return_value += 2
+    (await _refresh_tick(monkeypatch, state, plane, "9.9.9.9")).assert_called_once()
+    assert svc.reloads == 1
+    _assert_pinned(tmp_path / "config.json", svc, "9.9.9.9")
+    (await _refresh_tick(monkeypatch, state, plane, "9.9.9.9")).assert_not_called()
+
+
+async def test_returning_to_installed_address_cancels_expiry(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(endpoints, "monotonic", clock)
+    assert (await plane.apply(state.snapshot()))[0]
+    svc.reloads = 0
+    for ip in ("8.8.4.4", "8.8.8.8"):
+        (await _refresh_tick(monkeypatch, state, plane, ip)).assert_not_called()
+    clock.return_value += endpoints.MAX_STALE_BYPASS_S + 1
+    (await _refresh_tick(monkeypatch, state, plane, "8.8.4.4")).assert_not_called()
+    assert svc.reloads == 0
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+async def test_standby_address_waits_for_selection_or_probe(tmp_path, monkeypatch, materialize):
+    state, svc, clash, plane, ref = _endpoint_state(tmp_path, monkeypatch)
+    assert (await plane.apply(state.snapshot()))[0]
+    path = tmp_path / "config.json"
+    initial = path.read_bytes()
+    svc.reloads = 0
+
+    def move_node(d):
+        d.endpoints["node.example.net"] = ResolvedEndpoint(ip="8.8.4.4", at=now_iso())
+
+    # Neither a re-apply nor switching between unchanged nodes should pick
+    # up a deferred edit and take every existing connection down.
+    assert (await plane.apply(await state.update(move_node)))[0]
+    alternate = ActiveServerRef(subscription_id="sub-1", server_id="1.1.1.1:443")
+    clash.delay = AsyncMock(return_value=10)
+    await _preflight(alternate, state, clash, plane)
+    clash.delay.assert_awaited_once()
+    await state.update(lambda d: setattr(d, "active_server", alternate))
+    assert (await plane.apply(state.snapshot()))[0]
+    assert svc.reloads == 0 and svc.capture_installed
+    assert path.read_bytes() == initial
+    _assert_pinned(path, svc, "8.8.8.8")
+    assert clash.selects[-1] == ("select", "sub-1/1.1.1.1:443")
+
+    if materialize:
+        await _preflight(ref, state, clash, plane)
+        assert svc.reloads == 1
+        _assert_pinned(path, svc, "8.8.4.4")
+    await state.update(lambda d: setattr(d, "active_server", ref))
+    assert (await plane.apply(state.snapshot()))[0]
+    assert svc.reloads == 1
+    assert clash.selects[-1] == ("select", "other/node.example.net:8443")
+    _assert_pinned(path, svc, "8.8.4.4")
 
 
 async def test_switching_off_stops_forwarding_without_selecting_direct(tmp_path):

@@ -66,7 +66,7 @@ async def refresh_all(state: State, fetcher: httpx.AsyncClient, pipeline: Pipeli
     list kept (better a stale list than an empty one).
 
     Mirrors the route's apply policy: a refresh only nudges the data plane when
-    it touched the *active* server's subscription, so refreshing a background
+    it changed the *active* server's subscription, so refreshing a background
     subscription never disrupts the running VPN (its new servers become live on
     the next selection, which reloads anyway).
     """
@@ -86,7 +86,9 @@ async def refresh_all(state: State, fetcher: httpx.AsyncClient, pipeline: Pipeli
             logger.warning("auto-refresh %r: no usable servers; keeping old list", sub.label)
             continue
         try:
-            _, selected = await state.replace_subscription_servers(sub.id, servers, expected=sub)
+            _, selected = await state.replace_subscription_servers(
+                sub.id, servers, expected=sub, background=True
+            )
         except (KeyError, ValueError):
             # A user removed the list or another refresh already replaced it.
             continue

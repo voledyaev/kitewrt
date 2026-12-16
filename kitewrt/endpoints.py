@@ -22,10 +22,9 @@ address. That catches a sinkhole (0.0.0.0, 127.x, a private block-page
 address) — not an ISP block page served from a public IP, which looks like any
 other answer; DoH coming first is what guards against that.
 
-A changed address is a structural change (the config's `server` field moves),
-so it costs one sing-box restart — which is why an address is only replaced
-when the current one is no longer among the answers. Round-robin DNS that
-merely reorders its answers changes nothing.
+A changed dial address costs a sing-box restart. Keep an address while it is
+among the answers, and defer changes to idle nodes until they are needed.
+The persisted cache can therefore be newer than the running configuration.
 """
 
 from __future__ import annotations
@@ -37,12 +36,13 @@ import logging
 import socket
 import struct
 from collections.abc import Iterable
+from time import monotonic
 from typing import Any
 
 import httpx
 
 from kitewrt.http import request_bytes
-from kitewrt.state import Data, ResolvedEndpoint, now_iso
+from kitewrt.state import Data, ResolvedEndpoint, active_host, now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,8 @@ BUILTIN_DOH = (
 )
 
 REFRESH_INTERVAL_S = 1800
+# Leave one polling interval within a day for retiring stale /32 exemptions.
+MAX_STALE_BYPASS_S = 24 * 3600 - REFRESH_INTERVAL_S
 _TIMEOUT_S = 5.0
 
 
@@ -100,8 +102,7 @@ def server_addresses(snap: Data) -> list[str]:
     return [f"{ip}/32" for ip in sorted(set(bypass_endpoints(snap).values()))]
 
 
-def bypass_endpoints(snap: Data) -> dict[str, str]:
-    """The same dedicated endpoints drive LAN DNS answers and kernel bypass."""
+def _classify(snap: Data) -> tuple[dict[str, str], set[str]]:
     result: dict[str, str] = {}
     shared_ips: set[str] = set()
     for sub in snap.subscriptions:
@@ -119,6 +120,52 @@ def bypass_endpoints(snap: Data) -> dict[str, str]:
                 shared_ips.add(ip)
             else:
                 result[srv.host] = ip
+    return result, shared_ips
+
+
+class InstalledEndpoints:
+    """One generation of outbound pins, static DNS answers and /32 exemptions."""
+
+    def __init__(self, snap: Data) -> None:
+        self.pins = dict(snap.endpoints)
+        self.exemptions = set(bypass_endpoints(snap).values())
+        self.stale_since: float | None = None
+
+    def refresh_due(self, snap: Data) -> bool:
+        """Retire shared edges now and batch other withdrawals for at most a day."""
+        dedicated, shared = _classify(snap)
+        if not self.exemptions.isdisjoint(shared):
+            return True
+        if self.exemptions.issubset(dedicated.values()):
+            self.stale_since = None
+            return False
+        now = monotonic()
+        if self.stale_since is None:
+            self.stale_since = now
+        return now - self.stale_since >= MAX_STALE_BYPASS_S
+
+    def for_comparison(self, snap: Data, required_hosts: set[str] | None = None) -> Data:
+        """Compare live settings without picking up unrelated background DNS.
+
+        Only substitute the address cache. Credential, rule, transport and
+        subscription changes still go through the full structural comparison.
+        """
+        if snap.endpoints == self.pins or self.refresh_due(snap):
+            return snap
+        required = set(required_hosts or ())
+        active = active_host(snap)
+        if active is not None:
+            required.add(active)
+        for host in required:
+            before, after = self.pins.get(host), snap.endpoints.get(host)
+            if (before.ip if before else None) != (after.ip if after else None):
+                return snap
+        return snap.model_copy(update={"endpoints": self.pins})
+
+
+def bypass_endpoints(snap: Data) -> dict[str, str]:
+    """The same dedicated endpoints drive LAN DNS answers and kernel bypass."""
+    result, shared_ips = _classify(snap)
     # An automatic /32 exemption must never short-circuit a user IP deny.
     # Remove it from DNS, the TPROXY rule and the kernel set together. Leave
     # final decisions (including order and port qualifiers) to sing-box.
@@ -288,7 +335,7 @@ async def refresh(
     """Resolve every server hostname. Returns (changed addresses, hosts to forget).
 
     Never raises; a host no source can resolve keeps its last good address.
-    The caller commits the result (and signals an apply when addresses moved).
+    The caller commits the result and decides whether a live apply is needed.
     """
     snap = state.snapshot()
     hosts = server_hostnames(snap)

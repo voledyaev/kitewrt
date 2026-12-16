@@ -199,6 +199,10 @@ class Data(BaseModel):
     # subscription are pruned by the resolver pump.
     endpoints: dict[str, ResolvedEndpoint] = Field(default_factory=dict)
 
+    def endpoint_ip(self, host: str) -> str | None:
+        ep = self.endpoints.get(host)
+        return ep.ip if ep else None
+
 
 # Per-server fields that are bearer secrets (or unused by the UI) and must NOT
 # leave the daemon: the UI renders only id/name/country/type/host/port, while
@@ -223,8 +227,7 @@ def redacted_state_dict(snap: Data) -> dict[str, Any]:
     return redact_state_dict(snap.model_dump(mode="json"))
 
 
-def _selected_node(data: Data) -> Server | None:
-    ref = data.active_server
+def server_for_ref(data: Data, ref: ActiveServerRef | None) -> Server | None:
     if ref is None:
         return None
     for sub in data.subscriptions:
@@ -233,16 +236,21 @@ def _selected_node(data: Data) -> Server | None:
     return None
 
 
+def active_host(data: Data) -> str | None:
+    """The selected node's dial host, shared by every profile using that name."""
+    node = server_for_ref(data, data.active_server)
+    return node.host if node else None
+
+
 def _egress_intent(data: Data) -> tuple:
     # A provider may replace credentials at the same host:port while an apply
     # or exit check is in flight. Its tag alone cannot identify that session.
-    node = _selected_node(data)
-    ep = data.endpoints.get(node.host) if node is not None else None
+    node = server_for_ref(data, data.active_server)
     return (
         data.vpn_on,
         data.active_server,
         node,
-        ep.ip if ep else None,
+        data.endpoint_ip(node.host) if node else None,
         data.applying,
         data.last_apply,
     )
@@ -352,7 +360,7 @@ class State:
 
     def active_server(self) -> Server | None:
         """Return a detached copy of the node selected in the current state."""
-        node = _selected_node(self._data)
+        node = server_for_ref(self._data, self._data.active_server)
         return node.model_copy(deep=True) if node is not None else None
 
     def has_subscription(self, subscription_id: str) -> bool:
@@ -443,7 +451,12 @@ class State:
         return await self.update(mutate), selected
 
     async def replace_subscription_servers(
-        self, subscription_id: str, servers: list[Server], *, expected: Subscription | None = None
+        self,
+        subscription_id: str,
+        servers: list[Server],
+        *,
+        expected: Subscription | None = None,
+        background: bool = False,
     ) -> tuple[Data, bool]:
         """Commit a refresh against its original list and the current VPN intent.
 
@@ -461,8 +474,12 @@ class State:
                 sub.source != expected.source or sub.servers != expected.servers
             ):
                 raise ValueError("subscription changed while refreshing; try again")
-            sub.servers = list(servers)
             sub.fetched_at = now_iso()
+            # Manual refresh can request recovery. An unchanged periodic
+            # refresh should not close LAN access for a fresh exit probe.
+            if background and sub.servers == servers:
+                return
+            sub.servers = list(servers)
             selected = (
                 d.active_server is not None and d.active_server.subscription_id == subscription_id
             )

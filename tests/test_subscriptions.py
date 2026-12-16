@@ -98,15 +98,19 @@ async def test_refresh_all_signals_only_when_active_sub_changes(tmp_path):
     sub_id = await _seed_sub(state)
     # Make the de server active.
     srv_id = state.snapshot().subscriptions[0].servers[0].id
-    await state.update(
-        lambda d: setattr(
-            d, "active_server", ActiveServerRef(subscription_id=sub_id, server_id=srv_id)
-        )
-    )
+
+    def activate(d):
+        d.active_server = ActiveServerRef(subscription_id=sub_id, server_id=srv_id)
+        d.vpn_on = True
+
+    await state.update(activate)
     pipeline = FakePipeline()
+    async with _fetcher(lambda r: httpx.Response(200, content=_b64_sub(_VLESS))) as f:
+        assert await refresh_all(state, f, pipeline) == 1
+    assert pipeline.signals == 0 and not state.snapshot().applying
     async with _fetcher(lambda r: httpx.Response(200, content=_b64_sub(_VLESS, _VLESS2))) as f:
         await refresh_all(state, f, pipeline)
-    assert pipeline.signals == 1  # active sub touched → apply nudged
+    assert pipeline.signals == 1  # actual membership change
 
 
 async def test_refresh_all_signals_when_the_active_server_is_rotated_away(tmp_path):

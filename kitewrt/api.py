@@ -69,7 +69,15 @@ from kitewrt.singbox.config import (
     active_tag,
 )
 from kitewrt.singbox.service import SINGBOX_BIN, SINGBOX_CONFIG, SingBoxService
-from kitewrt.state import ApplyResult, Data, ResolvedEndpoint, State, now_iso, redact_state_dict
+from kitewrt.state import (
+    ApplyResult,
+    Data,
+    ResolvedEndpoint,
+    State,
+    active_host,
+    now_iso,
+    redact_state_dict,
+)
 from kitewrt.subscriptions import refresh_all as refresh_all_subscriptions
 from kitewrt.sysmetrics import SystemMetrics
 from kitewrt.watchdog import Watchdog
@@ -473,7 +481,11 @@ async def _ruleset_refresh_pump(
 
 
 async def _endpoint_refresh_pump(
-    state: State, pipeline: PipelineLike, client: httpx.AsyncClient, kick: asyncio.Event
+    state: State,
+    pipeline: PipelineLike,
+    client: httpx.AsyncClient,
+    kick: asyncio.Event,
+    data_plane: SingBoxDataPlane | None = None,
 ) -> None:
     """Keep every server hostname's remembered address current. Runs at once
     on start, then every half hour, or immediately when the hostnames change.
@@ -483,20 +495,36 @@ async def _endpoint_refresh_pump(
         try:
             kick.clear()
             changed, forget = await endpoints.refresh(state, client)
-            if changed or forget:
+            # Check deferred /32 withdrawals even on a quiet DNS tick.
+            if (
+                changed
+                or forget
+                or (data_plane is not None and data_plane.bypass_refresh_due(state.snapshot()))
+            ):
+                apply_now = False
 
                 def mutate(
                     d: Data,
                     changed: dict[str, ResolvedEndpoint] = changed,
                     forget: set[str] = forget,
                 ) -> None:
-                    d.endpoints.update(changed)
-                    for host in forget:
+                    nonlocal apply_now
+                    # Selection and subscriptions can change while DNS is in
+                    # flight. Decide under the same lock as the cache update.
+                    hosts = endpoints.server_hostnames(d)
+                    moved = hosts.intersection(changed)
+                    d.endpoints.update({h: changed[h] for h in moved})
+                    for host in forget - hosts:
                         d.endpoints.pop(host, None)
-                    if changed:
+                    apply_now = (d.vpn_on and active_host(d) in moved) or (
+                        data_plane is not None and data_plane.bypass_refresh_due(d)
+                    )
+                    if apply_now:
                         d.applying = True
 
-                await commit_and_signal(state, pipeline, mutate, signal=bool(changed))
+                await state.update(mutate)
+                if apply_now:
+                    pipeline.signal()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(kick.wait(), timeout=endpoints.REFRESH_INTERVAL_S)
         except asyncio.CancelledError:
@@ -877,7 +905,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     state.add_listener(_kick_on_host_change)
     endpoint_task = asyncio.create_task(
-        _endpoint_refresh_pump(state, pipeline, direct_http, endpoint_kick),
+        _endpoint_refresh_pump(state, pipeline, direct_http, endpoint_kick, data_plane),
         name="kitewrt-endpoint-refresh",
     )
     # Reconcile the data plane with whatever vpn_on persisted from the last

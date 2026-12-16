@@ -113,7 +113,9 @@ async def _delay_test_all(
     if clash is None:
         raise HTTPException(503, "delay-test unavailable: no data plane")
     if dataplane is not None:
-        ok, msg = await dataplane.ensure_materialized(snap)
+        ok, msg = await dataplane.ensure_materialized(
+            snap, required_hosts={s.host for s in sub.servers}
+        )
         if not ok:
             raise HTTPException(503, f"could not start proxy for delay-test: {msg}")
     return await rank_by_delay(clash, sub_id, sub.servers)
@@ -157,6 +159,7 @@ async def auto_select_server(
             or tested is None
             or current.servers != tested.servers
             or current.source != tested.source
+            or any(d.endpoint_ip(s.host) != before.endpoint_ip(s.host) for s in tested.servers)
             or revision != state.egress_revision
         ):
             raise HTTPException(
