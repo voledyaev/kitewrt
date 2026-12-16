@@ -2,8 +2,8 @@
 
 Five resolvers — four mirroring the routing split, plus the bootstrap that
 resolves the proxy servers' own hostnames:
-  * `dns-direct` — a plain-UDP resolver (the user's `direct_dns`, default
-    Cloudflare; empty → `type: local`). Direct-routed (home-region) domains
+  * `dns-direct` — the router's system resolver by default, optionally overridden
+    with a plain-UDP resolver via `direct_dns`. Direct-routed (home-region) domains
     resolve here, on the direct path. Set it to a regional resolver if you rely
     on region-specific GeoDNS.
   * `dns-fake` — a fake-IP resolver. Proxy-routed (foreign) A/AAAA queries get a

@@ -335,7 +335,10 @@ servers' own hostnames.
   and `localhost`, so LAN hosts reachable by name aren't fake-IP'd and proxied
   (the proxy can't resolve a private name).
 
-**`dns-direct` may be the router's own resolver — and by default it is.**
+**Direct connections use the router's resolver by default.** The direct outbound
+explicitly uses `dns-direct` for names received through HTTP CONNECT or sniffing,
+just as the DNS rules do for direct-routed client queries. This also applies
+when a custom direct DNS server is configured.
 Under the tun this was a hard deadlock: sing-box's `hijack-dns` rule pulled
 dnsmasq's upstream queries back into sing-box, and it 0-byte'd the VPN on first
 deploy. Under TPROXY the capture hooks PREROUTING only and dnsmasq's upstream is

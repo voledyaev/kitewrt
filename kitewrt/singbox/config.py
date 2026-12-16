@@ -21,7 +21,7 @@ from typing import Any
 from kitewrt import divert
 from kitewrt.endpoints import bypass_endpoints, pin
 from kitewrt.rulesets import kinds, localize
-from kitewrt.singbox.dns import DNS_BOOTSTRAP, build_dns
+from kitewrt.singbox.dns import DNS_BOOTSTRAP, DNS_DIRECT, build_dns
 from kitewrt.singbox.outbound import build_outbound, outbound_tag
 from kitewrt.singbox.route import build_route
 from kitewrt.state import Data, effective_doh_url
@@ -146,7 +146,15 @@ def build_config(
 
     outbounds: list[dict[str, Any]] = [ob for _, ob in server_obs]
     outbounds.append(selector)
-    outbounds.append({"type": "direct", "tag": "direct"})
+    # HTTP CONNECT and sniffed destinations can still be hostnames at dial time.
+    # Use the same resolver as client-side DNS queries for direct destinations.
+    outbounds.append(
+        {
+            "type": "direct",
+            "tag": "direct",
+            "domain_resolver": {"server": DNS_DIRECT, "strategy": "ipv4_only"},
+        }
+    )
     # No `block` outbound: the legacy special outbounds (block/dns) are
     # deprecated and slated for removal from sing-box. A user rule that asks to
     # block is rewritten to the modern `{"action": "reject"}` route action by

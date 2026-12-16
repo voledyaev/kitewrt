@@ -575,6 +575,8 @@ def test_config_full_shape_and_selector_membership():
         assert member in real_tags
     assert "direct" in selector["outbounds"]
     assert cfg["experimental"]["clash_api"]["external_controller"]
+    direct = next(ob for ob in cfg["outbounds"] if ob["tag"] == "direct")
+    assert direct["domain_resolver"] == {"server": DNS_DIRECT, "strategy": "ipv4_only"}
     assert cfg["route"]["default_domain_resolver"] == {
         "server": DNS_BOOTSTRAP,
         "strategy": "ipv4_only",
