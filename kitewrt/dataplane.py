@@ -559,8 +559,7 @@ class SingBoxDataPlane:
         return _read_disk_key(self._config_path, _structural_key)
 
     def _reload_lock(self) -> asyncio.Lock:
-        """Serialises `_reload`. Built lazily because on python 3.9 an
-        asyncio.Lock binds to the running loop at construction."""
+        """Serialises `_reload` on the daemon event loop."""
         if self._reload_mutex is None:
             self._reload_mutex = asyncio.Lock()
         return self._reload_mutex

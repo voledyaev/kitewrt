@@ -127,11 +127,10 @@ emulated, which is also why its install time is three times the others.
 
 ### Facts that differ per OpenWrt version
 
-- **21.02 ships Python 3.9; 22.03 ships 3.10; 23.05 and 24.10 ship 3.11.** The
-  locked requirements carry `python_full_version` markers, so 3.9 takes one
-  branch and everything newer takes another — an offline wheel bundle built for
-  the wrong one is rejected as `unsatisfiable` (the installer then falls back to
-  PyPI, which defeats the point of the bundle).
+- **21.02 ships Python 3.9; 22.03 ships 3.10; 23.05 and 24.10 ship 3.11.**
+  ARM64 and x86-64 use the firmware interpreter to bootstrap a separate
+  Python 3.15 runtime for the daemon. ARMv7 requires firmware Python 3.11+.
+  Use `--probe` to choose the Python version and CPU for offline wheels.
 - **On 22.03+ `/sbin/fw3` is a symlink to fw4.** kitewrt takes its "fw3" path
   and it works, because fw4 accepts the fw3 UCI syntax — but any `command -v
   fw3` detection is a false positive there. (`--probe` resolves symlinks for
@@ -202,10 +201,8 @@ no venv), put on `PYTHONPATH` by the init script.
 
 > The deps are **exact pins with hashes**, in the checked-in
 > `installer/resources/requirements.txt` — the versions CI tested, not a range
-> resolved on the router. The lock carries `python_full_version` markers so 3.9
-> (OpenWrt 21.02) takes one branch and 3.10+ takes another; an offline wheel
-> bundle built for the wrong one is rejected as `unsatisfiable`, and the
-> installer then falls back to PyPI, which defeats the point of the bundle.
+> resolved on the router. Build offline wheels for the daemon runtime.
+> If the wheel bundle is incompatible the installer falls back to PyPI.
 
 > pydantic v2 pulls `pydantic-core` (a Rust wheel), the only compiled
 > dependency. uv resolves the `musllinux_1_1_*` build for the router's arch — it

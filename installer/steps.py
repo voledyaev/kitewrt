@@ -200,8 +200,7 @@ def find_local_artifact(artifacts_dir: Path | str | None, name: str) -> Path | N
 def find_local_wheels(artifacts_dir: Path | str | None) -> list[Path]:
     """Wheel files under `artifacts_dir/wheels` (for an offline dependency install),
     sorted; empty when the dir is absent. The user fills this with `pip download`
-    output matching their router's python/arch (so it stays correct across the
-    py3.9 / py3.10 split between OpenWrt releases)."""
+    output matching the daemon interpreter and CPU reported by --probe."""
     if artifacts_dir is None:
         return []
     wheel_dir = Path(artifacts_dir) / "wheels"
@@ -919,9 +918,8 @@ async def install_python_deps(
     REMOTE_VENDOR on PYTHONPATH.
 
     `requirements` is `uv export`'s output — every version pinned to what the
-    CI matrix tested, every wheel hashed. The environment markers in it are
-    what make one file correct for both the router's python 3.9 and a
-    developer runtime, so it is exported once and resolved per interpreter.
+    CI matrix tested, every wheel hashed. Markers select dependencies for the
+    daemon interpreter, which can differ from firmware Python.
 
     This replaced `pip3 install 'fastapi>=0.110,<1'`: ranges meant a router
     provisioned months after a release ran a dependency tree nobody had tested,
@@ -994,7 +992,7 @@ async def install_python_deps(
     )
     await router.run(fixup, check=False, timeout=30.0)
     # Full import smoke-test under the ROUTER's interpreter: a missing wheel (a
-    # pure-python dep like eval_type_backport on py3.9) or a botched compiled-ext
+    # pure-Python dependency) or a botched compiled-ext
     # .so fixup (pydantic-core) otherwise crash-loops the daemon at first boot
     # with only logread as evidence. Fail loudly here with a pointer instead.
     rc, out, _ = await router.run(
@@ -1008,7 +1006,7 @@ async def install_python_deps(
             "the daemon's deps don't import under the router's python "
             f"({out.strip()[:200] or 'no output'}).\n"
             "  A wheel is missing or arch/abi-mismatched (the pydantic-core .so "
-            "fixup missed, or a pure-python dep absent on py3.9). Check the wheels "
+            "fixup missed, or a missing Python dependency). Check the wheels "
             "match the router's python/arch (kitewrt --probe shows the version)."
         )
     ok("python deps installed")

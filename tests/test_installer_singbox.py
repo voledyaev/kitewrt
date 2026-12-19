@@ -971,7 +971,7 @@ async def test_install_deps_fails_loudly_on_missing_dep(tmp_path):
         if "sha256sum" in cmd:
             return (0, f"{steps.UV_SHA256['aarch64-unknown-linux-musl']}  x", "")
         if "import fastapi" in cmd:  # the import smoke-test
-            return (1, "ModuleNotFoundError: No module named 'eval_type_backport'", "")
+            return (1, "ModuleNotFoundError: No module named 'anyio'", "")
         return (0, "", "")
 
     r = FakeRouter(respond)
@@ -1094,6 +1094,22 @@ def _run_probe_script(path_prefix: Path | None = None) -> str:
     return subprocess.run(
         [shell, "-c", flows._PROBE_SCRIPT], capture_output=True, text=True, env=env
     ).stdout
+
+
+@pytest.mark.parametrize("arch", ["armv7l", "aarch64", "x86_64"])
+def test_probe_distinguishes_old_firmware_from_daemon_runtime(tmp_path, arch):
+    (tmp_path / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
+    (tmp_path / "python3").write_text(
+        '#!/bin/sh\ncase "$2" in *sys.exit*) exit 1 ;; *) echo 3.9 ;; esac\n'
+    )
+    for command in ("uname", "python3"):
+        (tmp_path / command).chmod(0o755)
+    out = _run_probe_script(tmp_path)
+    if arch == "armv7l":
+        assert "firmware Python 3.11+ required" in out
+        assert "pip download" not in out
+    else:
+        assert f"daemon-python: {steps.PYTHON_VERSION}" in out
 
 
 def test_probe_resolves_a_compat_symlink(tmp_path):

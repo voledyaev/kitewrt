@@ -4,7 +4,7 @@ router over SSH.
 End-to-end flow on a clean router (no Entware, no USB, no reboot):
   1. SSH as root → a normal POSIX shell
   2. Pre-flight: confirm OpenWrt + opkg, detect arch, ensure iptables/tproxy,
-  3. opkg install python3 + pip; pip-install the daemon's deps to a target dir
+  3. Bootstrap Python, select the daemon runtime and install locked deps with uv
   4. Fetch the pinned sing-box binary → /usr/bin/sing-box (musl loader shim)
   5. Upload kitewrt/ source, install the procd init scripts (singbox + kitewrt)
   6. Install the fw3 MSS clamp + IPv6 blocks; start the daemon
@@ -80,6 +80,11 @@ def main() -> None:
         "offline install (default: installer/artifacts/)",
     )
     args = parser.parse_args()
+
+    if not args.local and sys.version_info < (3, 11):
+        parser.error(
+            "the SSH installer needs Python 3.11 or newer. Run uv sync --locked --extra installer"
+        )
 
     if args.local:
         if args.uninstall or args.probe or args.target or args.refresh_recovery:

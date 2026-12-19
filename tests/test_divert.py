@@ -18,10 +18,10 @@ from kitewrt import divert
 def _fresh_lock():
     """Clear the module's lazily-built lock before every test.
 
-    On python 3.9 an `asyncio.Lock` binds to the running loop at construction,
-    the module builds it once, and pytest gives each test a fresh loop — so a
-    leftover lock silently succeeds on an uncontended `acquire()` and raises
-    `RuntimeError: got Future attached to a different loop` on a contended one.
+    Pytest gives each test its own event loop. A contended lock can become
+    bound to the previous test's loop. An uncontended `acquire()` can still
+    succeed, while a contended one raises
+    `RuntimeError: got Future attached to a different loop`.
     Doing this here rather than per-test means a `monkeypatch.setattr` can't
     "restore" the stale one at teardown. Production has a single loop for the
     process lifetime, which is why the daemon never hits this.

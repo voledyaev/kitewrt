@@ -293,6 +293,9 @@ if [ -x {steps.REMOTE_PYTHON} ]; then
 elif [ "$arch" = aarch64 ] || [ "$arch" = x86_64 ]; then
     pyver={".".join(steps.PYTHON_VERSION.split(".")[:2])}
     echo "daemon-python: {steps.PYTHON_VERSION} (will be installed separately from firmware Python)"
+elif [ -n "$pyver" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    echo "daemon-python: unsupported on $arch (firmware Python 3.11+ required)"
+    pyver=
 fi
 # Glob, not "ld-musl-$(uname -m)": on armv7 `uname -m` is armv7l while the
 # loader is /lib/ld-musl-armhf.so.1, so the exact form reported glibc on a musl

@@ -82,11 +82,7 @@ async def test_state_listener_exception_does_not_break_update(tmp_path):
 
 @pytest.fixture
 def fresh_loop():
-    """A current event loop for the sync TestClient tests. On py3.9 State()'s
-    `asyncio.Lock` binds to the current loop at construction, and a prior test's
-    `asyncio.run()` leaves the current loop set to None (so `get_event_loop()`
-    raises instead of auto-creating) — so each sync test needs its own loop set
-    up front. Also used to close the async fetcher without a throwaway loop."""
+    """Give synchronous TestClient tests a loop to close the async fetcher."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     yield loop

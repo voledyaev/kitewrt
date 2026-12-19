@@ -5,18 +5,12 @@ description = "Web-managed VPN / transparent-proxy orchestrator for OpenWrt rout
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "voledyaev" }]
-# OpenWrt 21.02 ships python 3.9 — keep the daemon 3.9-compatible.
-requires-python = ">=3.9"
-# Floors, not pins. New ARM64/x86-64 installs use managed Python 3.15;
-# firmware Python is retained for bootstrap. Keep source compatibility and
-# tested dependency branches for legacy Python 3.9, even though current
-# FastAPI/AnyIO/Starlette releases require newer interpreters. uv.lock records
-# the exact per-interpreter resolution; 3.9/3.10 are compatibility targets,
-# not supported security baselines.
+# Firmware Python only bootstraps the managed interpreter and legacy restore.
+requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.168.3",
     # Plain uvicorn, NOT [standard]. The extra pulls uvloop and httptools —
-    # C extensions with no musllinux/cp39 wheels, so a router has to build them
+    # C extensions that can lack musllinux wheels, so a router has to build them
     # and OpenWrt has no gcc. The installer had always quietly installed plain
     # uvicorn, which meant CI tested a different event loop and HTTP parser
     # than the router ran. `websockets` is the one extra we actually use (the
@@ -26,23 +20,21 @@ dependencies = [
     "httpx>=0.28.1",
     # Reject bundles predating the October 2026 compromised-CA removal.
     "certifi>=2026.10.23",
-    # pydantic (via fastapi) can't evaluate PEP-604 `X | None` annotations on
-    # python 3.9 without this; OpenWrt 21.02 ships 3.9.
-    "eval_type_backport; python_version < '3.10'",
 ]
 
 [project.optional-dependencies]
 # A real extra: `pip install kitewrt[installer]` is how someone gets the
 # Mac-side deploy tool, so it stays discoverable to plain pip.
 installer = [
-    "asyncssh>=2.18",
+    "asyncssh>=2.24",
 ]
 
 # Dev tooling is a PEP 735 group rather than an extra — it is never part of a
 # release install, and `uv sync` picks it up by default.
 [dependency-groups]
 dev = [
-    "pytest>=8.3",
+    "httpx2>=2.0.0",  # Starlette TestClient only. The daemon still uses httpx.
+    "pytest>=9.0.3",
     "pytest-asyncio>=0.24",
     "ruff>=0.16",
 ]
@@ -74,8 +66,10 @@ default-groups = ["dev"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
+# Router bootstrap and local recovery import source files under firmware Python 3.9.
 target-version = "py39"
 line-length = 100
 src = ["kitewrt", "installer", "tests"]

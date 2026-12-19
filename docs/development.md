@@ -3,8 +3,8 @@
 ```sh
 git clone https://github.com/voledyaev/kitewrt.git
 cd kitewrt
-uv sync --extra installer            # dev group is synced by default
-uv run pytest                        # a few seconds
+uv sync --locked --extra installer            # dev group is synced by default
+uv run --locked pytest
 uv run ruff check .
 uv run kitewrt --probe root@192.168.8.1   # connectivity + state check, no changes
 ```
@@ -17,7 +17,7 @@ UI, rebuild and commit the result (CI fails if it's stale):
 
 ```sh
 cd web
-npm install
+npm ci
 npm run test           # vitest — health.ts and format.ts
 npm run build          # → ../kitewrt/static/
 npm run dev            # HMR dev server, proxies /api + /ws to a running daemon
@@ -25,10 +25,12 @@ npm run dev            # HMR dev server, proxies /api + /ws to a running daemon
 
 ## CI
 
-CI runs `ruff check`, `ruff format --check` and pytest across Python 3.9–3.15
-(3.9 is the floor because that's what OpenWrt 21.02 ships), validates the
-generated sing-box configs against the pinned real binary, and rebuilds the SPA
-to check the committed bundle hasn't drifted.
+CI runs `ruff check`, `ruff format --check` and pytest across Python 3.11–3.15.
+A separate check runs the local restore entry point with a mocked installer and
+extracts a sample runtime using only the Python 3.9 standard library. Run it
+with `uv run --no-project --python 3.9 python -S scripts/check_bootstrap.py`.
+CI also validates the generated sing-box configs against the pinned binary and
+rebuilds the SPA to verify the committed bundle.
 
 Release tags use the same locked uv environment, including the installer extra
 and the dev dependency group. The wheel resource check verifies that the guard
@@ -71,15 +73,13 @@ open queue is [docs/measured-facts.md](./measured-facts.md).
 
 ## Supported runtime and dependency updates
 
-The daemon source remains Python 3.9-compatible for legacy deployments and CI.
+The daemon and the SSH installer require Python 3.11 or newer.
 New ARM64/x86-64 musl installs use a checksummed, versioned standalone CPython
 3.15.3 runtime under `/usr/lib/kitewrt`, independently of the firmware's Python
 and OpenSSL. Other architectures need a firmware Python >=3.11. The system
-Python is retained for bootstrap and firmware self-restore. Python 3.9/3.10 are
-compatibility targets, not supported security baselines; their dependency
-branches cannot receive every upstream security update.
+Python is retained for bootstrap and firmware self-restore.
 
-CI also tests Python 3.13–3.15. The frontend build uses Node 26.15.1 LTS;
+The frontend build uses Node 26.15.1 LTS;
 TypeScript stays at 6.0.3 until typescript-eslint supports TypeScript 7. Security
 audits cover the supported Python environment and the complete npm lockfile.
 ARM64 and x86-64 CI containers exercise the real installer and HTTP/WebSocket

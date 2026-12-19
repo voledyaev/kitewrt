@@ -78,8 +78,6 @@ logger = logging.getLogger(__name__)
 # concurrent installs destroy each other: A flushes, B flushes, A creates the
 # chain, B's create fails, B rolls back by deleting the chain A is still
 # populating — and both end up reporting failure with no capture in place.
-# Built lazily because on python 3.9 an asyncio.Lock binds to the running loop
-# at construction time, and this module is imported before the loop exists.
 _lock: asyncio.Lock | None = None
 
 

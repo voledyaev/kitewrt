@@ -25,7 +25,7 @@ This is provided **as-is, with no warranty, for lawful purposes only**. You are 
 
 **On your machine** (macOS or Linux, on the same LAN as the router):
 
-- [**uv**](https://docs.astral.sh/uv/) — it fetches the right Python and the installer's dependencies, so there's no virtualenv to manage:
+- [**uv**](https://docs.astral.sh/uv/) — it fetches Python 3.11 or newer and the installer's dependencies, so there's no virtualenv to manage:
   ```sh
   curl -LsSf https://astral.sh/uv/install.sh | sh
   ```
@@ -34,7 +34,7 @@ This is provided **as-is, with no warranty, for lawful purposes only**. You are 
 **On the router:**
 
 - **OpenWrt 21.02+**, including GL.iNet firmware, with `opkg`, `fw3`/`fw4` and `uci`. fw4/nftables (22.03+) works via the `iptables-nft` compat shim.
-- **CPU `aarch64`, `x86_64` or `armv7`** — auto-detected; sing-box and uv each ship one build per arch.
+- **CPU `aarch64`, `x86_64` or `armv7`** — auto-detected; ARM64 and x86-64 get a separate Python 3.15 runtime. ARMv7 requires Python 3.11 or newer in the firmware. Older system Python on ARM64 and x86-64 can bootstrap the installation and recovery.
 - **~300 MB free overlay** (bootstrap Python + managed Python + deps + sing-box) and **≥ 256 MB RAM**. Small-flash 8/16 MB devices won't fit python3 at all.
 - **The iptables TPROXY target and full iproute2 (`ip-full`).** Both are hard requirements, and both are probed by *adding a real rule* rather than by asking `opkg`: without TPROXY nothing would be proxied, and busybox's built-in `ip` caps route-table IDs at 255 while the capture needs table 2023. The pre-flight installs each one if the feed has it and refuses to continue if it can't — this is exactly the failure that used to produce a green install on which nothing was ever tunnelled.
 - **root SSH with a *password*.** The installer authenticates with a password only; a key-only router isn't supported. It prompts once (or reads `--password-env VAR`) and uses it for that one session.
@@ -55,7 +55,7 @@ Seven targets have been installed from scratch and checked end to end — a LAN 
 ```sh
 git clone https://github.com/voledyaev/kitewrt.git
 cd kitewrt
-uv sync --extra installer
+uv sync --locked --extra installer
 uv run kitewrt root@192.168.8.1
 ```
 

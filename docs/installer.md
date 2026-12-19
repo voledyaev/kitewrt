@@ -47,9 +47,9 @@ release quietly ran a dependency tree CI had never seen. uv installs the exact
 locked versions with hash verification, and drops the `python3-pip` package
 (5.4 MB) and one more feed from the requirements.
 
-The lock carries `python_full_version` markers, so 3.9 (OpenWrt 21.02) takes one
-branch and 3.10+ takes another — see [the per-version
-notes](./openwrt-notes.md#facts-that-differ-per-openwrt-version).
+The SSH installer and daemon require Python 3.11 or newer. The bootstrap
+interpreter can be older on [routers with a managed runtime](./openwrt-notes.md#facts-that-differ-per-openwrt-version).
+Use the daemon version shown by `--probe` when preparing offline wheels.
 
 ## BBR: the one system-wide setting the installer changes
 

@@ -129,8 +129,7 @@ class SingBoxService:
         # both drive sing-box and did not know about each other: an off-apply
         # landing mid-restart saw a live pid with no Clash API yet, concluded
         # sing-box was unusable and stopped it — and the watchdog's retry then
-        # started it again with no capture (red-team finding). Built lazily:
-        # on python 3.9 an asyncio.Lock binds to the loop at construction.
+        # started it again with no capture.
         self._op_mutex: asyncio.Lock | None = None
         self._bypass: list[str] = []
 

@@ -6,10 +6,10 @@ routing and personal router credentials out of this public repository.
 ## Architecture and accepted decisions
 
 - Python daemon + FastAPI, React/TypeScript UI in `web/`, bundled UI in `kitewrt/static/`;
-  Mac-side installer in `installer/`. Keep daemon source compatibility with Python 3.9.
-  New ARM64/x86-64 installs use pinned managed CPython under `/usr/lib/kitewrt`;
-  keep firmware Python/libc intact. Legacy 3.9/3.10 dependency branches are not
-  supported security baselines.
+  Mac-side installer in `installer/`. Use Python 3.11+ for the daemon
+  and SSH installer. Keep the bootstrap and local recovery paths compatible
+  with firmware Python 3.9 without third-party packages. ARM64/x86-64 installs
+  use managed CPython under `/usr/lib/kitewrt`. Keep firmware Python/libc intact.
 - The current data plane is TPROXY. Old TUN-era DNS-loop and throughput claims are
   superseded. Empty direct DNS intentionally means system/dnsmasq upstream; advanced
   overrides remain optional. Test changes against the current pinned sing-box.
@@ -30,7 +30,7 @@ routing and personal router credentials out of this public repository.
 ## Verification and delivery
 
 Read `.github/workflows/` before changing CI or compatibility assumptions. Run the
-relevant pytest tests, Ruff, Python 3.9 compatibility and generated-config checks;
+relevant pytest tests, Ruff, the Python 3.9 bootstrap check and generated-config checks;
 verify the web build and bundled asset consistency for frontend changes.
 Review new failure paths introduced by a fix, including VPN off and daemon death.
 Router-destroying experiments belong in an available lab first. Live deployment

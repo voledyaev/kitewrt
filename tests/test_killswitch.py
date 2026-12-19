@@ -18,8 +18,7 @@ from kitewrt import killswitch
 def _reset_depth():
     # The reentrancy refcount is module-global; isolate each test. Reset the lock
     # to None so it's recreated lazily inside THIS test's event loop on first use
-    # — a module-level asyncio.Lock binds to the loop it's built in (at
-    # construction time on Python 3.9), which otherwise leaks across test loops.
+    # because contention can bind an asyncio.Lock to a specific loop.
     killswitch._engaged_depth = 0
     killswitch._lock = None
     yield

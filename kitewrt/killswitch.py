@@ -157,11 +157,7 @@ def _delete_args(wan: str) -> list[str]:
 # open — a real-IP leak. Re-adding a second bracket must not silently reintroduce
 # that, and the refcount is what makes it safe to.
 _engaged_depth = 0
-# Created lazily inside the running loop, NOT at import: on Python 3.9 (the
-# OpenWrt 21.02 floor) `asyncio.Lock()` binds to the event loop at construction
-# time, so building it at import — when no loop is running — would bind it to the
-# wrong loop and raise "bound to a different event loop" the first time the
-# daemon's loop acquires it. (3.10+ binds lazily, which masked this locally.)
+# Keep lock creation inside the event loop that uses it.
 _lock: asyncio.Lock | None = None
 
 
