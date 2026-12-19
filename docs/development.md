@@ -73,13 +73,13 @@ open queue is [docs/measured-facts.md](./measured-facts.md).
 
 The daemon source remains Python 3.9-compatible for legacy deployments and CI.
 New ARM64/x86-64 musl installs use a checksummed, versioned standalone CPython
-3.15.2 runtime under `/usr/lib/kitewrt`, independently of the firmware's Python
+3.15.3 runtime under `/usr/lib/kitewrt`, independently of the firmware's Python
 and OpenSSL. Other architectures need a firmware Python >=3.11. The system
 Python is retained for bootstrap and firmware self-restore. Python 3.9/3.10 are
 compatibility targets, not supported security baselines; their dependency
 branches cannot receive every upstream security update.
 
-CI also tests Python 3.13–3.15. The frontend build uses Node 26.14.0 LTS;
+CI also tests Python 3.13–3.15. The frontend build uses Node 26.15.1 LTS;
 TypeScript stays at 6.0.3 until typescript-eslint supports TypeScript 7. Security
 audits cover the supported Python environment and the complete npm lockfile.
 ARM64 and x86-64 CI containers exercise the real installer and HTTP/WebSocket

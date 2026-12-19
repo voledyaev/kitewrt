@@ -375,7 +375,7 @@ with real exit codes and uploads files as raw bytes over stdin (dropbear ships
 no SFTP; base64 would need a decoder the router may not have). Steps: preflight
 (OpenWrt + opkg, arch via `uname -m`, a real TPROXY-target probe, an `-m set`
 probe, an `ip rule … lookup 2023` probe, BBR) → opkg bootstrap Python, then
-checksummed standalone CPython 3.15.2 on ARM64/x86-64 (other architectures need
+checksummed standalone CPython 3.15.3 on ARM64/x86-64 (other architectures need
 firmware Python >=3.11). A pinned uv installs binary-only deps from the hashed
 `installer/resources/requirements.txt` into `vendor.next`, smoke-tests them
 under the selected runtime, and activates them after the old daemon stops → fetch

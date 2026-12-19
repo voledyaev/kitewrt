@@ -13,10 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-          version: '0.13.12'
+          version: '0.14.0'
 
       - name: Install kitewrt + dev + installer deps
         run: uv sync --locked --python 3.15 --extra installer
@@ -38,6 +38,6 @@ jobs:
         # No binary artifact to attach: kitewrt ships as Python source.
         # The README's install step is `git clone` + `uv sync`, so
         # the release page is just a changelog landmark.
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true

@@ -46,21 +46,21 @@ them from the official releases — a mirror with a repacked tarball will fail.
 ## sing-box (the usual blocker — GitHub)
 
 The pinned version is `SINGBOX_VERSION` in [`installer/steps.py`](../steps.py)
-(currently **1.14.9**). For a Flint 2 / any aarch64 router:
+(currently **1.14.10**). For a Flint 2 / any aarch64 router:
 
 ```sh
-curl -fLO https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-arm64.tar.gz
-mv sing-box-1.14.9-linux-arm64.tar.gz installer/artifacts/
+curl -fLO https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-arm64.tar.gz
+mv sing-box-1.14.10-linux-arm64.tar.gz installer/artifacts/
 ```
 
 ## uv (also GitHub)
 
 The pinned version is `UV_VERSION` in [`installer/steps.py`](../steps.py)
-(currently **0.13.12**). uv is what installs the daemon's Python deps on the
+(currently **0.14.0**). uv is what installs the daemon's Python deps on the
 router — it replaced pip, so this is not optional. Same arch, `musl` target:
 
 ```sh
-curl -fLO https://github.com/astral-sh/uv/releases/download/0.13.12/uv-aarch64-unknown-linux-musl.tar.gz
+curl -fLO https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-unknown-linux-musl.tar.gz
 mv uv-aarch64-unknown-linux-musl.tar.gz installer/artifacts/
 ```
 
@@ -89,7 +89,7 @@ uv run kitewrt --probe root@192.168.8.1     # substitute your router's address
 
 ```
 python: 3.9.15
-daemon-python: 3.15.2 (will be installed separately from firmware Python)
+daemon-python: 3.15.3 (will be installed separately from firmware Python)
 arch: aarch64 (musl)
 --
 to build an offline wheel bundle, run this on your admin machine:
@@ -135,10 +135,10 @@ GitHub is blocked, which is exactly why this folder covers GitHub and PyPI only.
 
 ## Managed Python (ARM64 and x86-64)
 
-New installs pin CPython **3.15.2**, python-build-standalone build **20261201**.
+New installs pin CPython **3.15.3**, python-build-standalone build **20261215**.
 For ARM64, place the official checksummed archive
-`cpython-3.15.2+20261201-aarch64-unknown-linux-musl-install_only_stripped.tar.gz`
-from the [20261201 release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261201)
+`cpython-3.15.3+20261215-aarch64-unknown-linux-musl-install_only_stripped.tar.gz`
+from the [20261215 release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215)
 in this directory. Use `x86_64-unknown-linux-musl` for x86-64. Static builds cannot
 load pydantic-core and are not supported. Offline wheels must match Python 3.15
 and the router's musllinux architecture. The installer leaves firmware Python
