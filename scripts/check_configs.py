@@ -118,7 +118,9 @@ def cases() -> dict[str, Data]:
         {"domain": ["x.example"], "outbound": "proxy"},
         {"ip_cidr": ["10.0.0.0/8"], "outbound": "direct"},
     ]
+    v6 = _reality().model_copy(update={"id": "2001:db8::1:8443", "host": "2001:db8::1"})
     return {
+        "ipv6-endpoint": _snap([v6, hy2, trojan]),
         "reality-vision-tcp": _snap([_reality()]),
         "vless-ws-tls": _snap([ws_vless]),
         "hysteria2": _snap([hy2]),
@@ -175,7 +177,7 @@ LOCALIZED_CASE = "remote-rule-sets-localized"
 
 def _build(name: str, snap: Data, tmp: str) -> dict:
     if name != LOCALIZED_CASE:
-        return build_config(snap)
+        return build_config(snap, ipv6_wan=name == "ipv6-endpoint")
     rs_dir = Path(tmp) / "rulesets"
     ensure_present(snap.rule_sets, rs_dir)
     return build_config(snap, ruleset_dir=rs_dir)

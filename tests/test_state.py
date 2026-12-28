@@ -11,7 +11,7 @@ from kitewrt.state import (
     State,
     Subscription,
 )
-from kitewrt.vless import Server
+from kitewrt.vless import Server, parse_subscription
 
 
 @pytest.fixture
@@ -166,6 +166,30 @@ async def test_delete_subscription_keeps_active_when_unrelated(state):
     assert snap.active_server is not None
     assert snap.active_server.subscription_id == id1
     assert snap.vpn_on is True
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_refresh_preserves_selected_ipv6_after_duplicate_reordering(state, background):
+    a = "trojan://pw@[2001:0db8:0::2]:443"
+    b = "trojan://pw@[2001:db8::2]:443"
+    old = parse_subscription(a + "\n" + b)
+    new = parse_subscription(b + "\n" + a)
+    sub_id = await add_sub(state, "Foo", "x", old)
+
+    def select(d):
+        d.vpn_on = True
+        d.active_server = ActiveServerRef(subscription_id=sub_id, server_id=old[0].id)
+
+    await state.update(select)
+    await state.replace_subscription_servers(sub_id, new, background=background)
+    assert state.active_server() == new[0]
+    assert state.snapshot().vpn_on
+
+    # A different protocol at the same numeric address is not an alias.
+    changed = parse_subscription(a.replace("trojan", "hy2"))
+    await state.replace_subscription_servers(sub_id, changed)
+    assert state.active_server() is None
+    assert state.snapshot().vpn_on
 
 
 async def test_replace_subscription_servers_remembers_active_when_server_gone(state):

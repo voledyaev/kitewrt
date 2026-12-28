@@ -471,6 +471,14 @@ async def test_add_subscription_sub_wrapper_rejects_smuggled_scheme(setup):
     assert "must start with" in r.text
 
 
+@pytest.mark.parametrize("url", ["https://[2001:db8::1", "https://[invalid]:443/nodes"])
+async def test_invalid_ipv6_subscription_url_without_label(setup, url):
+    client, state, *_ = setup
+    r = await client.post("/api/subscriptions", json={"source": url})
+    assert r.status_code == 502
+    assert not state.snapshot().subscriptions
+
+
 async def test_add_subscription_label_derived_from_url(setup):
     client, state, _, routes = setup
     routes.add("http://provider.test/sub", httpx.Response(200, text=SAMPLE_VLESS_BODY))

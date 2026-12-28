@@ -76,7 +76,13 @@ Open **`http://192.168.8.1:8088/`** in any browser on the LAN — your router's 
 1. Paste your **VLESS subscription URL** (the standard base64-encoded list of `vless://` lines most providers serve at a per-user URL). You can also add an inline `vless://...` link directly. Formats accepted: [docs/vless-format.md](./docs/vless-format.md).
 2. In **Settings → routing rules**, paste a URL. Choose **Use actions from route rules** for a sing-box route document. For a standalone JSON or binary SRS rule-set, choose what happens to matching destinations: VPN, direct or block. The dropdown also shows the route for other destinations. With no custom rules, ordinary internet traffic uses the VPN and private/LAN traffic stays direct. See the [rules format](./docs/rules-format.md) or start from the [annotated example](./examples/rules-example.json).
 3. Pick a country.
-4. Flip the **VPN** switch on. Every device on the LAN now exits through the chosen server, with foreign-domain DNS handled inside the tunnel (instant fake-IP for A/AAAA, DoH for the rest — Cloudflare by default, editable) and home/local domains resolved directly.
+4. Flip the **VPN** switch on. Every device on the LAN now exits through the chosen server, with foreign-domain DNS handled inside the tunnel (instant fake IPv4 addresses for A records, DoH for other supported queries — Cloudflare by default, editable) and home/local domains resolved directly.
+
+The router can reach a VPN server over IPv4 or IPv6. For an IPv6 backup,
+add a separate [node with a bracketed IPv6 address or an AAAA-only hostname](./docs/vless-format.md#ipv6-nodes).
+A cached IPv4 address remains preferred while DNS keeps returning it.
+LAN capture stays IPv4-only. With VPN on, the firewall blocks public IPv6
+forwarding from LAN devices.
 
 Steps 1 and 3 happen on the **Subscriptions** tab — one card per subscription, with server tiles sorted by measured latency. With two or more subscriptions, open **Reorder subscriptions** to move cards up or down. KiteWrt saves the order on the router.
 

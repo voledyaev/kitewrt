@@ -308,26 +308,17 @@ DNS lives entirely inside the sing-box config (`kitewrt/singbox/dns.py`) — fiv
 resolvers: four mirroring the routing split, plus a bootstrap for the proxy
 servers' own hostnames.
 
-* `dns-fake` — a **fake-IP** resolver. Foreign (proxy-routed) A/AAAA queries get
-  a synthetic `198.18.x` address *instantly*; sing-box reverse-maps it back to
-  the domain when routing, so the real lookup happens at the proxy exit (correct
-  CDN, no ISP visibility). This is the Shadowrocket-style fake-IP — it removes a
-  per-domain DoH-over-proxy round trip (~140 ms each) that made page/video
-  startup slow. `strategy: ipv4_only` (the data plane is v4-only).
-* `dns-proxy` — DoH over the proxy. Now only the rarer non-A/AAAA foreign
-  queries (HTTPS/SVCB type 65/64, TXT, …); the bulk (A/AAAA) is fake-IP'd.
-* `dns-direct` — a plain-UDP resolver for direct-routed home-region/RU domains
-  (resolved real, so RU GeoDNS/CDN is correct on the direct path).
-* `dns-bootstrap` — the **same DoH endpoint as `dns-proxy`, with no detour**, so
-  sing-box dials it over its own WAN socket. It is wired as
-  `route.default_domain_resolver`, i.e. it is what resolves the proxy/VPN
-  *servers'* own hostnames. Deliberately not `dns-direct`: the RU plain-UDP path
-  serves stale or spoofed answers for foreign hosts, so a node whose A record
-  just moved keeps dialing the dead IP, silently, with a valid config and a
-  healthy process. This is why **the DoH URL must be an IP literal** — a
-  hostname here would itself need resolving, which is the loop this exists to
-  avoid. (A `detour: "direct"` is rejected at service start and `sing-box check`
-  does not catch it; only a real run does.)
+* `dns-fake` returns a synthetic IPv4 address for proxy-routed A queries.
+  sing-box maps it back to the domain when routing. The proxy exit performs
+  the real lookup. LAN clients receive no AAAA address under `ipv4_only`.
+* `dns-proxy` carries other proxy-routed queries, such as HTTPS and TXT,
+  over the selected VPN using DoH.
+* `dns-direct` uses the router's resolver by default or the configured UDP
+  resolver for direct destinations.
+* `dns-bootstrap` uses the same DoH endpoint over the router's WAN socket
+  for VPN server names without a pinned address. The DoH URL needs a numeric
+  host to avoid a circular lookup. Omit the detour here. An explicit
+  `detour: "direct"` passes `sing-box check` but fails at service startup.
 * `dns-local` — the router's own resolver (`type: local` → dnsmasq) for `*.lan`
   and `localhost`, so LAN hosts reachable by name aren't fake-IP'd and proxied
   (the proxy can't resolve a private name).
@@ -351,11 +342,29 @@ via dnsmasq, which is also the one that picks the right regional CDN.
 unreachable, every dial through a domain-addressed node failed (measured). The
 daemon now resolves each server hostname — the user's DoH, then
 `1.1.1.1`/`1.0.0.1`/`8.8.8.8`/`8.8.4.4` (RFC 8484 GET over HTTP/1.1; Quad9 needs
-HTTP/2 and is left out), then the router's resolver — accepts only public
-unicast IPv4, keeps the last good address in `state.json`, and writes it into
-the outbound's `server` (TLS `server_name` stays the hostname). An address is
-replaced only when it is no longer among the answers, so round-robin DNS does
-not restart sing-box. `dns-bootstrap` remains for a host never resolved yet.
+HTTP/2 and is left out), then the router's resolver. Within each source,
+KiteWrt prefers public IPv4. If there is no usable A record and the WAN has
+an IPv6 route with a public source address, it also checks AAAA. A local
+UDP socket lookup checks the route to each IPv6 candidate without sending
+data. The delay test checks actual connectivity.
+
+The daemon keeps a public unicast address in `state.json` and writes it into
+the outbound's `server` (TLS `server_name` stays the hostname). Round-robin
+changes within the chosen family keep the current address while it remains
+in the answer. If the WAN route disappears, KiteWrt omits the unavailable
+IPv6 address from the running configuration but retains the cached address
+for recovery. Restoring a backup skips IPv6 pins without a local route.
+A local route check runs every 30 seconds for the selected name when it
+depends on IPv6. A route change triggers an apply and DNS refresh, including
+when IPv6 comes up after boot. A failed connection alone does not select
+another address. Unpinned names, including gRPC authorities, use
+`dns-bootstrap` with `prefer_ipv4` when the router has an IPv6 route at
+configuration time and `ipv4_only` otherwise.
+
+Only the router uses this IPv6 transport. IPv6 server addresses never enter
+the LAN hosts map, IPv4 direct routes or kernel bypass set. LAN DNS and the
+direct outbound keep their IPv4-only strategy. The forwarding guard still
+blocks public IPv6 until the user switches the VPN off.
 
 The resolver refreshes the cache every 30 minutes. While the VPN is on,
 a change to the selected host requests an apply immediately. Other changes

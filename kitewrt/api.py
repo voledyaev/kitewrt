@@ -480,6 +480,26 @@ async def _ruleset_refresh_pump(
             await asyncio.sleep(RULESET_RETRY_INTERVAL_S)
 
 
+async def _watch_ipv6_route(state: State, pipeline: PipelineLike, kick: asyncio.Event) -> None:
+    """Reconcile a late WAN route even while a DNS refresh is blocked."""
+    previous = endpoints.active_ipv6_route(state.snapshot())
+
+    def check_route(snap: Data) -> None:
+        nonlocal previous
+        current = endpoints.active_ipv6_route(snap)
+        if previous and current and previous[0] == current[0] and previous[1] != current[1]:
+            pipeline.signal()
+            kick.set()
+        previous = current
+
+    # Establish the baseline as soon as a node is selected or VPN turns
+    # on. The WAN can come up before the next periodic check.
+    state.add_listener(check_route)
+    while True:
+        await asyncio.sleep(30)
+        check_route(state.snapshot())
+
+
 async def _endpoint_refresh_pump(
     state: State,
     pipeline: PipelineLike,
@@ -512,7 +532,13 @@ async def _endpoint_refresh_pump(
                     # Selection and subscriptions can change while DNS is in
                     # flight. Decide under the same lock as the cache update.
                     hosts = endpoints.server_hostnames(d)
-                    moved = hosts.intersection(changed)
+                    # WAN routes can change while other hosts resolve. Do not
+                    # displace a good IPv4 pin with a now unusable AAAA answer.
+                    moved = {
+                        h
+                        for h in hosts.intersection(changed)
+                        if ":" not in changed[h].ip or endpoints.ipv6_available(changed[h].ip)
+                    }
                     d.endpoints.update({h: changed[h] for h in moved})
                     for host in forget - hosts:
                         d.endpoints.pop(host, None)
@@ -908,6 +934,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         _endpoint_refresh_pump(state, pipeline, direct_http, endpoint_kick, data_plane),
         name="kitewrt-endpoint-refresh",
     )
+    route_task = asyncio.create_task(
+        _watch_ipv6_route(state, pipeline, endpoint_kick), name="kitewrt-ipv6-route"
+    )
     # Reconcile the data plane with whatever vpn_on persisted from the last
     # run — a daemon restart never leaves the proxy out of sync. Bracketed
     # fail-closed when vpn_on, so the boot window (procd started sing-box with a
@@ -941,6 +970,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         refresh_task.cancel()
         ruleset_task.cancel()
         endpoint_task.cancel()
+        route_task.cancel()
         guard_event_task.cancel()
         boot_task.cancel()  # may still be waiting on the clock / holding the bracket
         # Every step here is BOUNDED, and that is the whole point. procd sends
@@ -976,7 +1006,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # stranded past this budget is cleared by the next start's
         # `killswitch.sweep()`.
         await asyncio.wait(
-            {metrics_task, refresh_task, ruleset_task, endpoint_task, guard_event_task, boot_task},
+            {
+                metrics_task,
+                refresh_task,
+                ruleset_task,
+                endpoint_task,
+                route_task,
+                guard_event_task,
+                boot_task,
+            },
             timeout=_STOP_BUDGET_S,
         )
         with contextlib.suppress(asyncio.TimeoutError):

@@ -88,6 +88,67 @@ def _shadowrocket_uri(authority_plain: str, query: str) -> str:
     return f"vless://{blob}?{query}"
 
 
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "vless://uuid@[2001:0DB8:0::1]:8443?security=tls",
+        "hy2://pw@[2001:db8::1]:8443",
+        "hysteria://[2001:db8::1]:8443?auth=pw&upmbps=10&downmbps=100",
+        "trojan://pw@[2001:db8::1]:8443",
+        "tuic://uuid:pw@[2001:db8::1]:8443",
+        "ss://aes-128-gcm:pw@[2001:db8::1]:8443",
+        "ss://" + base64.b64encode(b"aes-128-gcm:pw@[2001:db8::1]:8443").decode(),
+    ],
+)
+def test_ipv6_node_brackets_only_in_host_port_pair(uri):
+    from kitewrt.singbox.outbound import build_outbound
+
+    node = parse_node(uri)
+    assert node.name == "[2001:db8::1]:8443"
+    outbound = build_outbound(node, "node")
+    assert outbound["server"] == "2001:db8::1"
+    assert outbound["server_port"] == 8443
+    if node.type != "shadowsocks":
+        assert outbound["tls"]["server_name"] == node.host
+
+
+@pytest.mark.parametrize("addr", ["[2001:db8::1]", "2001:0db8::1"])
+def test_vmess_ipv6_address_and_explicit_sni(addr):
+    from kitewrt.singbox.outbound import build_outbound
+
+    cfg = {"add": addr, "id": "uuid", "tls": "tls", "sni": "node.example"}
+    node = parse_node("vmess://" + base64.b64encode(json.dumps(cfg).encode()).decode())
+    assert node.name == "[2001:db8::1]:443"
+    assert node.id == f"{addr}:443"  # selection key persisted before IPv6 normalisation
+    outbound = build_outbound(node, "node")
+    assert outbound["server"] == "2001:db8::1"
+    assert outbound["tls"]["server_name"] == "node.example"
+
+
+@pytest.mark.parametrize("port", [None, ""])
+def test_vmess_empty_port_retains_default(port):
+    cfg = {"add": "node.example", "id": "uuid", "port": port}
+    assert parse_node("vmess://" + base64.b64encode(json.dumps(cfg).encode()).decode()).port == 443
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, float("inf")])
+def test_invalid_ports_do_not_poison_the_subscription(port):
+    cfg = {"add": "[2001:db8::1]", "port": port, "id": "uuid"}
+    bad = "vmess://" + base64.b64encode(json.dumps(cfg).encode()).decode()
+    good = "trojan://pw@[2001:db8::1]:443"
+    body = "\n".join([bad, "hy2://pw@[2001:db8::1]:0", good])
+    assert parse_subscription(body) == [parse_node(good)]
+
+
+def test_shadowrocket_ipv6_with_peer():
+    from kitewrt.singbox.outbound import build_outbound
+
+    node = parse_node(_shadowrocket_uri("none:uuid@[2001:db8::2]:443", "tls=1&peer=node.example"))
+    outbound = build_outbound(node, "node")
+    assert outbound["server"] == "2001:db8::2"
+    assert outbound["tls"]["server_name"] == "node.example"
+
+
 def test_parse_link_shadowrocket_reality():
     """A real Shadowrocket export: base64 authority, remarks label, peer/xtls/
     fingerprint param names, and `tls=1` standing in for security=reality."""

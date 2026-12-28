@@ -44,12 +44,11 @@ async def add_subscription(
 ) -> dict[str, Any]:
     label = req.label.strip()
     source = req.source.strip()
-    if not label:
-        label = _derive_label(source)
     servers = await _fetch_and_parse(fetcher, source)
     if not servers:
         raise HTTPException(400, "no usable servers in subscription")
-    await state.add_subscription(label, source, servers)
+    # Validate the URL before deriving a label from possibly malformed brackets.
+    await state.add_subscription(label or _derive_label(source), source, servers)
     # New sub doesn't change runtime state — no apply needed.
     return state_payload(state.snapshot())
 

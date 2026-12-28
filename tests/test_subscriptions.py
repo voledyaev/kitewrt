@@ -56,6 +56,30 @@ async def test_fetch_and_parse_http_source():
     assert {s.host for s in servers} == {"de.example.com", "fi.example.com"}
 
 
+async def test_ipv6_source_survives_malformed_nodes_and_deduplicates_addresses():
+    url = "https://[2001:db8::1]:8443/nodes"
+
+    def handler(request):
+        assert str(request.url) == url
+        return httpx.Response(
+            200,
+            content=_b64_sub(
+                "vless://uuid@[2001:db8::1",
+                "hy2://pw@[fe80::1%25eth0]:443",
+                "trojan://pw@[2001:0db8:0::2]:443#first",
+                "trojan://pw@[2001:db8::2]#duplicate",
+                _VLESS,
+            ),
+        )
+
+    async with _fetcher(handler) as f:
+        servers = await fetch_and_parse(f, "sub://" + base64.b64encode(url.encode()).decode())
+    assert [(s.id, s.name) for s in servers] == [
+        ("2001:0db8:0::2:443", "first"),  # preserve the selected ID across refreshes
+        ("de.example.com:443", "DE"),
+    ]
+
+
 async def test_fetch_and_parse_inline_node_skips_fetch():
     called = False
 

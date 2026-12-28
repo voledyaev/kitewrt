@@ -29,7 +29,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
 
 from kitewrt.deps import PipelineDep, StateDep, commit_and_signal
-from kitewrt.endpoints import acceptable
+from kitewrt.endpoints import acceptable, unroutable_ipv6
 from kitewrt.schemas import DnsConfigReq, state_payload
 from kitewrt.state import (
     ActiveServerRef,
@@ -145,6 +145,8 @@ async def restore_backup(
         raise HTTPException(400, f"backup has invalid DNS settings: {str(exc)[:200]}") from None
     candidate = _normalised(Data(**{f: getattr(restored, f) for f in _FIELDS}))
     candidate.endpoints = {h: ep for h, ep in candidate.endpoints.items() if acceptable(ep.ip)}
+    for host in unroutable_ipv6(candidate):
+        candidate.endpoints.pop(host)
     if candidate.active_server is not None and not any(
         sub.id == candidate.active_server.subscription_id
         and any(srv.id == candidate.active_server.server_id for srv in sub.servers)

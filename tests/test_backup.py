@@ -206,6 +206,17 @@ async def test_a_backup_cannot_pin_a_server_to_loopback(env):
     assert state.snapshot().endpoints == {}
 
 
+@pytest.mark.parametrize("wan6", [False, True])
+async def test_restored_ipv6_pin_requires_a_local_route(env, monkeypatch, wan6):
+    c, state, _ = env
+    monkeypatch.setattr("kitewrt.endpoints.ipv6_available", lambda ip: wan6)
+    host = "node.example"
+    pins = {host: {"ip": "2a03::1", "at": "t"}, "invalid.example": {"ip": "::1", "at": "t"}}
+    r = await c.post("/api/backup", json=_crafted(endpoints=pins))
+    assert r.status_code == 200
+    assert set(state.snapshot().endpoints) == ({host} if wan6 else set())
+
+
 async def test_an_oversized_backup_is_refused_by_its_declared_length(env):
     c, *_ = env
     r = await c.post(

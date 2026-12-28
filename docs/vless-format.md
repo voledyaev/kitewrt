@@ -39,6 +39,28 @@ vless://<UUID>@<HOST>:<PORT>?<query>#<fragment>
 | `query` | `security=reality&type=tcp&...` | Transport + crypto params |
 | `fragment` | `🇵🇱⚡Poland` (URL-encoded) | Human-readable label |
 
+### IPv6 nodes
+
+Use brackets around a numeric IPv6 host in a node URI. Keep the certificate
+name in the TLS settings. For example, a TLS node can look like this:
+
+```
+vless://11111111-2222-3333-4444-555555555555@[2001:db8::42]:443?security=tls&sni=edge.example#Backup
+```
+
+Replace the documentation address and credentials with the provider's values.
+KiteWrt passes the bare address to sing-box and retains the SNI. VMess JSON
+accepts a bare or bracketed IPv6 address in `add`. Zone IDs are unsupported.
+
+The router needs IPv6 connectivity to use an IPv6 node. For a separate
+backup, use an IPv6 literal or an AAAA-only name and select it explicitly.
+A blocked IPv4 address can remain in DNS and in the address cache.
+See [server hostname resolution](./openwrt-notes.md#dns) for the address policy.
+
+For the subscription download URL itself, use a hostname or IPv4 address.
+The current HTTP proxy client drops brackets around IPv6 literals in CONNECT
+requests. This limitation only concerns fetching the list through the proxy.
+
 ### Query parameters (Reality protocol — most common today)
 
 | Param | Example | Required | Notes |

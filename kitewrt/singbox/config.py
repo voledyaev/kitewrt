@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from kitewrt import divert
-from kitewrt.endpoints import bypass_endpoints, pin
+from kitewrt.endpoints import bypass_endpoints, is_ip, pin
 from kitewrt.rulesets import kinds, localize
 from kitewrt.singbox.dns import DNS_BOOTSTRAP, DNS_DIRECT, build_dns
 from kitewrt.singbox.outbound import build_outbound, outbound_tag
@@ -125,6 +125,7 @@ def selector_default(snap: Data) -> str:
 def build_config(
     snap: Data,
     *,
+    ipv6_wan: bool = False,
     ruleset_dir: str | Path | None = None,
     ruleset_kinds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -181,16 +182,15 @@ def build_config(
         # VPN-on into direct internet. Reject before DNS and user direct rules;
         # VPN-off builds the ordinary route again, preserving the escape hatch.
         route["rules"].insert(0, {"action": "reject"})
-    # Resolve outbound *server* domains over `dns-bootstrap` — encrypted DoH on
-    # the `direct` outbound. NOT `dns-direct`: its plain-UDP RU resolver serves
-    # stale/spoofed answers for foreign hosts, so a domain-addressed node whose A
-    # record just moved (e.g. to escape a block) keeps dialing the dead old IP —
-    # silently, since the config is valid and the process is up. `disable_cache`
-    # so a corrected A record is picked up on the next reconnect instead of being
-    # pinned for the upstream TTL; `ipv4_only` matches the v4-only capture.
+    # Unpinned VPN servers (including gRPC) use off-tunnel bootstrap DoH.
+    # Only the router dials these names. LAN DNS and direct destinations
+    # stay IPv4-only because the forwarding path captures IPv4.
+    # With only numeric endpoints the resolver is unused. Keep the config
+    # stable when a WAN address appears or disappears.
+    dual_stack = ipv6_wan and any(not is_ip(ob["server"]) for _, ob in server_obs)
     route["default_domain_resolver"] = {
         "server": DNS_BOOTSTRAP,
-        "strategy": "ipv4_only",
+        "strategy": "prefer_ipv4" if dual_stack else "ipv4_only",
         "disable_cache": True,
     }
     # No loop-avoidance mark is needed, but NOT because sing-box excludes its

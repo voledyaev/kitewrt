@@ -11,8 +11,9 @@ precisely what Russian ISPs have started blocking.
 So the daemon resolves server hostnames itself, from several sources in turn —
 the user's own DoH if they set one, a short built-in list of public DoH
 endpoints, and finally the router's resolver — and writes the answer into the
-generated config. The last good address is kept in `state.json`, so when every
-source fails the server is still dialed at the address that worked last.
+generated config. The last good address is kept in `state.json` across DNS
+failures. Ignore cached IPv6 addresses while their route is down. A server's
+transport may use IPv6 even though LAN capture and bypass remain IPv4-only.
 
 The order matters. Encrypted DNS first, because the reason `dns-bootstrap`
 existed at all was a plain-UDP ISP resolver returning a stale answer for a
@@ -42,7 +43,7 @@ from typing import Any
 import httpx
 
 from kitewrt.http import request_bytes
-from kitewrt.state import Data, ResolvedEndpoint, active_host, now_iso
+from kitewrt.state import Data, ResolvedEndpoint, active_host, now_iso, server_for_ref
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ MAX_STALE_BYPASS_S = 24 * 3600 - REFRESH_INTERVAL_S
 _TIMEOUT_S = 5.0
 
 
-def _is_ip(host: str) -> bool:
+def is_ip(host: str) -> bool:
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -72,7 +73,7 @@ def _is_ip(host: str) -> bool:
 
 def server_hostnames(snap: Data) -> set[str]:
     """Every server host across all subscriptions that is a name, not an IP."""
-    return {srv.host for sub in snap.subscriptions for srv in sub.servers if not _is_ip(srv.host)}
+    return {srv.host for sub in snap.subscriptions for srv in sub.servers if not is_ip(srv.host)}
 
 
 # Transports that are routinely fronted by a CDN: the address such a node dials
@@ -108,12 +109,14 @@ def _classify(snap: Data) -> tuple[dict[str, str], set[str]]:
     for sub in snap.subscriptions:
         for srv in sub.servers:
             ip = srv.host
-            if not _is_ip(ip):
+            if not is_ip(ip):
                 ep = snap.endpoints.get(srv.host)
                 if ep is None:
                     continue
                 ip = ep.ip
-            if not acceptable(ip):
+            # IPv6 is for the router's own outbound only. It can never become
+            # a static LAN answer, a direct route or a kernel /32 exemption.
+            if ":" in ip or not acceptable(ip):
                 continue
             network = srv.params.get("net" if srv.type == "vmess" else "type", "").lower()
             if network in _CDN_TRANSPORTS or srv.params.get("plugin"):
@@ -218,22 +221,74 @@ def pin(outbound: dict[str, Any], host: str, endpoints: dict[str, ResolvedEndpoi
         headers.setdefault("Host", host)
 
 
+_GLOBAL_V6 = ipaddress.IPv6Network("2000::/3")
+_DOC_V6 = ipaddress.IPv6Network("3fff::/20")  # not private on older Python
+
+
 def acceptable(ip: str) -> bool:
-    """A public unicast IPv4 address — not a sinkhole, block page or LAN."""
+    """Only pin public unicast destinations, including in restored backups."""
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         return False
-    return addr.version == 4 and addr.is_global and not addr.is_multicast
+    if not addr.is_global or addr.is_multicast:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return True
+    # is_global alone can include scoped, site-local, mapped and translated
+    # addresses. In particular a mapped address could dial IPv4 via an AAAA.
+    return (
+        addr in _GLOBAL_V6
+        and addr not in _DOC_V6
+        and addr.scope_id is None
+        and addr.sixtofour is None
+    )
 
 
-# --- DNS wire format (RFC 1035), just enough for one A query -----------------
+def ipv6_available(ip: str = "2606:4700:4700::1111") -> bool:
+    """Ask the kernel for a route and source address without sending a packet.
+
+    UDP connect to a numeric literal does no DNS lookup or handshake. This
+    cannot prove upstream reachability; the normal delay test still does that.
+    """
+    if not socket.has_ipv6 or ":" not in ip or not acceptable(ip):
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+            probe.connect((ip, 443))
+            return acceptable(probe.getsockname()[0])
+    except OSError:
+        return False
 
 
-def build_query(host: str) -> bytes:
+def active_ipv6_route(snap: Data) -> tuple[str, bool] | None:
+    """Monitor only names whose dial address can depend on the IPv6 route."""
+    node = server_for_ref(snap, snap.active_server) if snap.vpn_on else None
+    if node is None or is_ip(node.host):
+        return None
+    ip = snap.endpoint_ip(node.host)
+    transport = node.params.get("net" if node.type == "vmess" else "type", "").lower()
+    if not ip or transport == "grpc":
+        return node.host, ipv6_available()
+    return (node.host, ipv6_available(ip)) if ":" in ip else None
+
+
+def unroutable_ipv6(snap: Data) -> set[str]:
+    """Cached pins that can no longer be used by the router."""
+    return {
+        host for host, ep in snap.endpoints.items() if ":" in ep.ip and not ipv6_available(ep.ip)
+    }
+
+
+# --- DNS wire format (RFC 1035, RFC 3596), one A or AAAA query ---------------
+
+
+def build_query(host: str, *, ipv6: bool = False) -> bytes:
     header = struct.pack(">HHHHHH", 0, 0x0100, 1, 0, 0, 0)  # id 0 per RFC 8484, RD
-    labels = b"".join(bytes([len(p)]) + p.encode("idna") for p in host.rstrip(".").split("."))
-    return header + labels + b"\x00" + struct.pack(">HH", 1, 1)  # A, IN
+    # DNS label lengths count wire bytes, including the IDNA prefix.
+    encoded = host.rstrip(".").encode("idna")
+    labels = b"".join(bytes([len(p)]) + p for p in encoded.split(b"."))
+    return header + labels + b"\x00" + struct.pack(">HH", 28 if ipv6 else 1, 1)
 
 
 def _skip_name(msg: bytes, i: int) -> int:
@@ -246,8 +301,9 @@ def _skip_name(msg: bytes, i: int) -> int:
         i += 1 + n
 
 
-def parse_a_records(msg: bytes) -> list[str]:
-    """The A records in a DNS response. Raises ValueError on a malformed one."""
+def parse_address_records(msg: bytes, *, ipv6: bool = False) -> list[str]:
+    """Only IN records of the requested address family from the answer section."""
+    wanted = (28, 1, 16) if ipv6 else (1, 1, 4)
     try:
         _, flags, qd, an, _, _ = struct.unpack(">HHHHHH", msg[:12])
         if flags & 0x000F:  # RCODE != NOERROR
@@ -258,10 +314,12 @@ def parse_a_records(msg: bytes) -> list[str]:
         out: list[str] = []
         for _ in range(an):
             i = _skip_name(msg, i)
-            rtype, _, _, rdlen = struct.unpack(">HHIH", msg[i : i + 10])
+            rtype, rclass, _, rdlen = struct.unpack(">HHIH", msg[i : i + 10])
             i += 10
-            if rtype == 1 and rdlen == 4:
-                out.append(socket.inet_ntoa(msg[i : i + 4]))
+            if i + rdlen > len(msg):
+                raise ValueError("truncated DNS record")
+            if (rtype, rclass, rdlen) == wanted:
+                out.append(str(ipaddress.ip_address(msg[i : i + rdlen])))
             i += rdlen
         return out
     except (struct.error, IndexError) as exc:
@@ -271,8 +329,10 @@ def parse_a_records(msg: bytes) -> list[str]:
 # --- sources -------------------------------------------------------------------
 
 
-async def via_doh(client: httpx.AsyncClient, url: str, host: str) -> list[str]:
-    q = base64.urlsafe_b64encode(build_query(host)).decode().rstrip("=")
+async def via_doh(
+    client: httpx.AsyncClient, url: str, host: str, *, ipv6: bool = False
+) -> list[str]:
+    q = base64.urlsafe_b64encode(build_query(host, ipv6=ipv6)).decode().rstrip("=")
     raw = await request_bytes(
         client,
         "GET",
@@ -282,14 +342,16 @@ async def via_doh(client: httpx.AsyncClient, url: str, host: str) -> list[str]:
         params={"dns": q},
         headers={"accept": "application/dns-message"},
     )
-    return parse_a_records(raw)
+    return parse_address_records(raw, ipv6=ipv6)
 
 
-async def via_system(host: str) -> list[str]:
+async def via_system(host: str, *, ipv6: bool = False) -> list[str]:
     """The router's own resolver (dnsmasq → the ISP's servers)."""
     loop = asyncio.get_running_loop()
     infos = await asyncio.wait_for(
-        loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
+        loop.getaddrinfo(
+            host, None, family=socket.AF_INET6 if ipv6 else socket.AF_INET, type=socket.SOCK_STREAM
+        ),
         timeout=_TIMEOUT_S,
     )
     seen: list[str] = []
@@ -308,21 +370,35 @@ def doh_sources(custom: str) -> list[str]:
 async def resolve(
     host: str, client: httpx.AsyncClient, doh_urls: Iterable[str]
 ) -> tuple[list[str], str] | None:
-    """(acceptable addresses, source) from the first source that has any."""
-    for url in doh_urls:
-        try:
-            ips = [ip for ip in await via_doh(client, url, host) if acceptable(ip)]
-        except Exception as exc:  # any failure → next source
-            logger.debug("DoH %s for %s failed: %s", url, host, exc)
-            continue
-        if ips:
-            return ips, url
-    try:
-        ips = [ip for ip in await via_system(host) if acceptable(ip)]
-    except Exception as exc:
-        logger.debug("system resolver for %s failed: %s", host, exc)
-        return None
-    return (ips, "system") if ips else None
+    """Prefer A within each source, keeping encrypted DNS ahead of plain DNS."""
+    have_v6 = None
+    for url in (*doh_urls, None):
+        for ipv6 in (False, True):
+            if ipv6:
+                if have_v6 is None:
+                    have_v6 = ipv6_available()
+                if not have_v6:
+                    break
+            try:
+                if url is None:
+                    answers = await via_system(host, ipv6=ipv6)
+                else:
+                    answers = await via_doh(client, url, host, ipv6=ipv6)
+            except Exception as exc:
+                logger.debug("resolver %s for %s failed: %s", url or "system", host, exc)
+                # Do not double the timeout for a blocked DoH service. System
+                # getaddrinfo, however, raises even for an empty A answer.
+                if url is not None:
+                    break
+                continue
+            ips = (
+                [ip for ip in answers if ipv6_available(ip)]
+                if ipv6
+                else [ip for ip in answers if ":" not in ip and acceptable(ip)]
+            )
+            if ips:
+                return ips, url or "system"
+    return None
 
 
 # Hosts whose last resolve attempt failed and was already logged (see refresh).
@@ -334,7 +410,7 @@ async def refresh(
 ) -> tuple[dict[str, ResolvedEndpoint], set[str]]:
     """Resolve every server hostname. Returns (changed addresses, hosts to forget).
 
-    Never raises; a host no source can resolve keeps its last good address.
+    On resolver failure keep the last good address across temporary WAN loss.
     The caller commits the result and decides whether a live apply is needed.
     """
     snap = state.snapshot()
@@ -342,17 +418,16 @@ async def refresh(
     _unresolved.intersection_update(hosts)
     sources = doh_sources(snap.dns.doh_url)
     changed: dict[str, ResolvedEndpoint] = {}
+    forget = set(snap.endpoints) - hosts
     for host in sorted(hosts):
         res = await resolve(host, client, sources)
         current = snap.endpoints.get(host)
         if res is None:
-            # Once per host per failure streak, not every 30 min: an IPv6-only
-            # host never resolves here (A records only), and logging it on each
-            # pass put 1,300 identical lines in two weeks of the persistent log.
+            # Once per host per failure streak, not every 30 min.
             log = logger.debug if host in _unresolved else logger.warning
             _unresolved.add(host)
             if current is None:
-                log("could not resolve server host %s from any source (no IPv4 address?)", host)
+                log("could not resolve server host %s to a usable address", host)
             else:
                 log(
                     "could not resolve server host %s; keeping its last good address %s",
@@ -374,5 +449,4 @@ async def refresh(
             via,
             f", was {current.ip}" if current else "",
         )
-    forget = set(snap.endpoints) - hosts
     return changed, forget

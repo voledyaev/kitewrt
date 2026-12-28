@@ -19,6 +19,7 @@ import binascii
 import json
 import logging
 import re
+from ipaddress import IPv6Address
 from urllib.parse import SplitResult, unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -358,12 +359,33 @@ def unwrap_subscription_uri(source: str) -> tuple[str, str]:
     return url.strip(), label
 
 
-def _resolve_port(parts: SplitResult, uri: str) -> int:
+def _split_node_uri(uri: str) -> SplitResult:
+    """A bad bracketed host must only discard its own subscription line."""
     try:
-        port = parts.port if parts.port is not None else 443
+        return urlsplit(uri)
     except ValueError as exc:
-        raise VlessParseError(f"invalid port in: {uri[:80]}") from exc
-    return port
+        raise VlessParseError("invalid node URI") from exc
+
+
+def _server_address(host: str, port: int) -> tuple[str, str]:
+    """Return a bare dial host and an unambiguous host:port display label.
+
+    urlsplit strips IPv6 brackets. VMess JSON may include them. Keep the
+    original ID spelling separately so refreshes preserve existing selections.
+    """
+    if not 1 <= port <= 65535:
+        raise VlessParseError("invalid node port")
+    if ":" not in host and "[" not in host and "]" not in host:
+        return host, f"{host}:{port}"
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "%" in host:
+        raise VlessParseError("scoped IPv6 node addresses are unsupported")
+    try:
+        host = str(IPv6Address(host))
+    except ValueError as exc:
+        raise VlessParseError("invalid IPv6 node address") from exc
+    return host, f"[{host}]:{port}"
 
 
 def _finish_server(
@@ -390,12 +412,16 @@ def _finish_server(
     host = parts.hostname or ""
     if not host:
         raise VlessParseError(f"missing host in: {uri[:80]}")
-    port = _resolve_port(parts, uri)
-    fragment = unquote(parts.fragment) or label
+    try:
+        port = parts.port if parts.port is not None else 443
+    except ValueError as exc:
+        raise VlessParseError("invalid node port") from exc
     server_id = f"{host}:{port}"
+    host, address = _server_address(host, port)
+    fragment = unquote(parts.fragment) or label
     return Server(
         id=server_id,
-        name=fragment or server_id,
+        name=fragment or address,
         country=detect_country(fragment),
         type=node_type,
         host=host,
@@ -422,7 +448,7 @@ def parse_link(uri: str) -> Server:
     """
     if not uri.startswith(_VLESS_SCHEME):
         raise VlessParseError(f"not a vless URI: {uri[:80]}")
-    parts = urlsplit(_expand_shadowrocket_vless(uri) or uri)
+    parts = _split_node_uri(_expand_shadowrocket_vless(uri) or uri)
     uuid = unquote(parts.username) if parts.username else ""
     if not uuid:
         raise VlessParseError(f"missing uuid in: {uri[:80]}")
@@ -447,7 +473,7 @@ def parse_hysteria2_link(uri: str) -> Server:
     """
     if not uri.startswith(_HY2_SCHEMES):
         raise VlessParseError(f"not a hysteria2 URI: {uri[:80]}")
-    parts = urlsplit(uri)
+    parts = _split_node_uri(uri)
     if parts.password is not None:
         password = f"{unquote(parts.username or '')}:{unquote(parts.password)}"
     else:
@@ -464,7 +490,7 @@ def parse_hysteria_link(uri: str) -> Server:
     """
     if not uri.startswith("hysteria://"):
         raise VlessParseError(f"not a hysteria URI: {uri[:80]}")
-    parts = urlsplit(uri)
+    parts = _split_node_uri(uri)
     q = _parse_query(parts.query)
     password = q.get("auth") or q.get("auth_str") or q.get("auth-str") or ""
     return _finish_server(parts, uri, node_type="hysteria", password=password)
@@ -478,7 +504,7 @@ def parse_trojan_link(uri: str) -> Server:
     """
     if not uri.startswith("trojan://"):
         raise VlessParseError(f"not a trojan URI: {uri[:80]}")
-    parts = urlsplit(uri)
+    parts = _split_node_uri(uri)
     password = unquote(parts.username) if parts.username else ""
     if not password:
         raise VlessParseError(f"missing password in: {uri[:80]}")
@@ -493,7 +519,7 @@ def parse_tuic_link(uri: str) -> Server:
     """
     if not uri.startswith("tuic://"):
         raise VlessParseError(f"not a tuic URI: {uri[:80]}")
-    parts = urlsplit(uri)
+    parts = _split_node_uri(uri)
     uuid = unquote(parts.username) if parts.username else ""
     password = unquote(parts.password) if parts.password else ""
     if not uuid:
@@ -536,7 +562,7 @@ def parse_shadowsocks_link(uri: str) -> Server:
     # Reuse the URI machinery for host / port / query / fragment via a clean
     # re-parse (the placeholder userinfo is ignored by _finish_server).
     tail = "#" + fragment if fragment else ""
-    parts = urlsplit("ss://_@" + hostport + tail)
+    parts = _split_node_uri("ss://_@" + hostport + tail)
     return _finish_server(parts, uri, node_type="shadowsocks", password=password, method=method)
 
 
@@ -564,17 +590,20 @@ def parse_vmess_link(uri: str) -> Server:
     if not host or not uuid:
         raise VlessParseError(f"missing add/id in vmess: {uri[:80]}")
     try:
-        port = int(cfg.get("port") or 443)
-    except (ValueError, TypeError) as exc:
-        raise VlessParseError(f"invalid vmess port in: {uri[:80]}") from exc
-    name = str(cfg.get("ps") or f"{host}:{port}")
+        raw_port = cfg.get("port")
+        port = 443 if raw_port in (None, "") else int(raw_port)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise VlessParseError("invalid vmess port") from exc
+    server_id = f"{host}:{port}"
+    host, address = _server_address(host, port)
+    name = str(cfg.get("ps") or address)
     params: dict[str, str] = {}
     for k in ("net", "type", "host", "path", "tls", "sni", "scy", "aid", "alpn", "fp"):
         v = cfg.get(k)
         if v not in (None, ""):
             params[k] = str(v)
     return Server(
-        id=f"{host}:{port}",
+        id=server_id,
         name=name,
         country=detect_country(name),
         type="vmess",
@@ -629,7 +658,7 @@ def parse_subscription(body: bytes | str) -> list[Server]:
     text = _decode_subscription_body(body)
 
     servers: list[Server] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, int]] = set()
     truncated = False
     for raw in text.splitlines():
         line = raw.strip()
@@ -639,9 +668,10 @@ def parse_subscription(body: bytes | str) -> list[Server]:
             srv = parse_node(line)
         except VlessParseError:
             continue
-        if srv.id in seen:
+        key = (srv.host, srv.port)
+        if key in seen:
             continue
-        seen.add(srv.id)
+        seen.add(key)
         servers.append(srv)
         if len(servers) >= MAX_SERVERS_PER_SUBSCRIPTION:
             truncated = True

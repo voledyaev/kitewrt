@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from kitewrt import endpoints
-from kitewrt.api import _endpoint_refresh_pump
+from kitewrt.api import _endpoint_refresh_pump, _watch_ipv6_route
 from kitewrt.apply import ApplyPipeline
 from kitewrt.dataplane import SingBoxDataPlane, _structural_key, reassert_selector
 from kitewrt.routes.server import _preflight
@@ -31,6 +31,12 @@ from kitewrt.state import (
 from kitewrt.vless import Server
 
 _ECHO = object()
+
+
+@pytest.fixture(autouse=True)
+def _ipv4_wan(monkeypatch):
+    # On-disk fixture configs model an IPv4-only router on every CI host.
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: False)
 
 
 class FakeService:
@@ -255,7 +261,8 @@ def _assert_pinned(path, svc, ip):
 
 
 async def _pump_once(monkeypatch, state, plane, ip, pipeline):
-    monkeypatch.setattr(endpoints, "resolve", AsyncMock(return_value=([ip], "test")))
+    answer = ([ip], "test") if ip else None
+    monkeypatch.setattr(endpoints, "resolve", AsyncMock(return_value=answer))
     # Stop the actual refresh pump at its first wait, after the commit.
     kick = asyncio.Event()
     monkeypatch.setattr(kick, "wait", AsyncMock(side_effect=asyncio.CancelledError))
@@ -305,6 +312,110 @@ async def test_endpoint_refresh_only_restarts_for_the_live_node(
         signal.assert_not_called()
         if vpn_on:
             assert state.egress_revision == revision
+
+
+async def test_ipv6_lost_during_refresh_keeps_working_ipv4(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch, active=True)
+    assert (await plane.apply(state.snapshot()))[0]
+    # DNS finished on a dual-stack WAN. The router is now IPv4-only.
+    (await _refresh_tick(monkeypatch, state, plane, "2a03::1")).assert_not_called()
+    assert state.snapshot().endpoint_ip("node.example.net") == "8.8.8.8"
+    _assert_pinned(tmp_path / "config.json", svc, "8.8.8.8")
+
+
+@pytest.mark.parametrize("active,vpn_on", [(True, True), (False, True), (True, False)])
+async def test_late_ipv6_route_only_wakes_active_name(tmp_path, monkeypatch, active, vpn_on):
+    state, _, _, _, _ = _endpoint_state(tmp_path, monkeypatch, active=active, vpn_on=vpn_on)
+    await state.update(lambda d: d.endpoints.clear())
+    pipeline, kick = Mock(), asyncio.Event()
+    probes = iter([False, True, True])
+    wan6 = False
+
+    async def tick(delay):
+        nonlocal wan6
+        wan6 = next(probes, None)
+        if wan6 is None:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: wan6)
+    with pytest.raises(asyncio.CancelledError):
+        await _watch_ipv6_route(state, pipeline, kick)
+    assert pipeline.signal.call_count == int(active and vpn_on)
+    assert kick.is_set() == (active and vpn_on)
+
+
+@pytest.mark.parametrize("vpn_on", [True, False])
+async def test_route_changes_between_selection_and_first_poll(tmp_path, monkeypatch, vpn_on):
+    state, _, _, _, ref = _endpoint_state(tmp_path, monkeypatch, active=not vpn_on, vpn_on=vpn_on)
+    await state.update(lambda d: d.endpoints.clear())
+    pipeline, kick = Mock(), asyncio.Event()
+    wan6 = False
+
+    def select(d):
+        d.vpn_on = True
+        d.active_server = ref
+
+    async def tick(delay):
+        nonlocal wan6
+        if wan6:
+            raise asyncio.CancelledError
+        await state.update(select)
+        pipeline.signal.assert_not_called()
+        wan6 = True
+
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: wan6)
+    with pytest.raises(asyncio.CancelledError):
+        await _watch_ipv6_route(state, pipeline, kick)
+    pipeline.signal.assert_called_once()
+    assert kick.is_set()
+
+
+async def test_ipv6_route_loss_releases_the_active_pin_without_lan_bypass(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch, active=True)
+    wan6 = True
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: wan6)
+    assert (await plane.apply(state.snapshot()))[0]
+    path = tmp_path / "config.json"
+    host = "node.example.net"
+    address = "2a03::1"
+    (await _refresh_tick(monkeypatch, state, plane, address)).assert_called_once()
+    cfg = json.loads(path.read_bytes())
+    # A pinned IP does not use bootstrap DNS.
+    assert cfg["route"]["default_domain_resolver"]["strategy"] == "ipv4_only"
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+    assert svc.bypass == ["1.1.1.1/32"]
+    assert address not in json.dumps([cfg["dns"], cfg["route"]])
+    assert any(o.get("server") == address for o in cfg["outbounds"])
+
+    original = cfg
+    # A DNS outage alone must not take down an otherwise usable tunnel.
+    (await _refresh_tick(monkeypatch, state, plane, None)).assert_not_called()
+    wan6 = False
+    assert (await plane.apply(state.snapshot()))[0]
+    assert state.snapshot().endpoint_ip(host) == address
+    cfg = json.loads(path.read_bytes())
+    assert cfg["route"]["default_domain_resolver"]["strategy"] == "ipv4_only"
+    assert any(o.get("server") == host for o in cfg["outbounds"])
+    assert svc.bypass == ["1.1.1.1/32"]
+    (await _refresh_tick(monkeypatch, state, plane, None)).assert_not_called()
+    wan6 = True
+    assert (await plane.apply(state.snapshot()))[0]
+    assert json.loads(path.read_bytes()) == original
+
+
+async def test_unpinned_ipv6_uses_bootstrap_only_for_vpn(tmp_path, monkeypatch):
+    state, svc, _, plane, _ = _endpoint_state(tmp_path, monkeypatch, active=True)
+    await state.update(lambda d: d.endpoints.clear())
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: True)
+    assert (await plane.apply(state.snapshot()))[0]
+    cfg = json.loads((tmp_path / "config.json").read_bytes())
+    assert cfg["route"]["default_domain_resolver"]["strategy"] == "prefer_ipv4"
+    assert cfg["dns"]["strategy"] == "ipv4_only"
+    direct = next(o for o in cfg["outbounds"] if o["tag"] == "direct")
+    assert direct["domain_resolver"]["strategy"] == "ipv4_only"
+    assert svc.bypass == ["1.1.1.1/32"]
 
 
 async def test_standby_cdn_moving_onto_a_bypassed_ip_revokes_the_exemption(tmp_path, monkeypatch):

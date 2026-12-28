@@ -108,7 +108,7 @@ def effective_doh_url(dns: DnsState) -> str:
 
 
 class ResolvedEndpoint(BaseModel):
-    """The last good IPv4 address of one server hostname (kitewrt.endpoints)."""
+    """The last good IP address of one server hostname (kitewrt.endpoints)."""
 
     ip: str
     at: str
@@ -193,7 +193,7 @@ class Data(BaseModel):
     # exist in any subscription) are harmless — the UI ignores keys it can't
     # match to a current server tile.
     pings: dict[str, PingResult] = Field(default_factory=dict)
-    # Last good IPv4 per server *hostname* (kitewrt.endpoints). The generated
+    # Last good IP per server *hostname* (kitewrt.endpoints). The generated
     # config dials these instead of the name, so a DNS or DoH block cannot take
     # a domain-addressed node down. Entries for hosts no longer in any
     # subscription are pruned by the resolver pump.
@@ -479,10 +479,27 @@ class State:
             # refresh should not close LAN access for a fresh exit probe.
             if background and sub.servers == servers:
                 return
+            ref = d.active_server
+            selected = ref is not None and ref.subscription_id == subscription_id
+            if selected and ref and not any(s.id == ref.server_id for s in servers):
+                # Older IDs preserve the provider's spelling. Deduplication or
+                # a change in compression can remove that spelling on refresh.
+                previous = server_for_ref(d, ref)
+                if previous and ":" in previous.host:
+                    try:
+                        host = str(ipaddress.IPv6Address(previous.host.strip("[]")))
+                    except ValueError:
+                        pass
+                    else:
+                        for node in servers:
+                            if (node.host, node.port, node.type) == (
+                                host,
+                                previous.port,
+                                previous.type,
+                            ):
+                                ref.server_id = node.id
+                                break
             sub.servers = list(servers)
-            selected = (
-                d.active_server is not None and d.active_server.subscription_id == subscription_id
-            )
             if selected:
                 d.applying = True
 

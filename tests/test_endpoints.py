@@ -7,8 +7,11 @@ connection, because sing-box re-resolved per dial through one DoH endpoint).
 
 from __future__ import annotations
 
+import base64
+import ipaddress
 import socket
 import struct
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -17,7 +20,7 @@ from kitewrt.endpoints import (
     acceptable,
     build_query,
     doh_sources,
-    parse_a_records,
+    parse_address_records,
     refresh,
     resolve,
     server_hostnames,
@@ -27,28 +30,45 @@ from kitewrt.state import ActiveServerRef, Data, ResolvedEndpoint, State, Subscr
 from kitewrt.vless import Server
 
 
-def _answer(host: str, ips: list[str], *, rcode: int = 0) -> bytes:
+def _answer(host: str, ips: list[str], *, rcode: int = 0, ipv6: bool = False) -> bytes:
     """A DNS response to `build_query(host)`, answers as compression pointers."""
-    q = build_query(host)
+    q = build_query(host, ipv6=ipv6)
     header = struct.pack(">HHHHHH", 0, 0x8180 | rcode, 1, len(ips), 0, 0)
     body = q[12:]
     for ip in ips:
-        body += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 300, 4) + socket.inet_aton(ip)
+        addr = ipaddress.ip_address(ip)
+        kind = 1 if addr.version == 4 else 28
+        body += b"\xc0\x0c" + struct.pack(">HHIH", kind, 1, 300, len(addr.packed)) + addr.packed
     return header + body
+
+
+@pytest.mark.parametrize("ipv6,rrtype", [(False, 1), (True, 28)])
+def test_idn_query_counts_encoded_label_bytes(ipv6, rrtype):
+    wire = build_query("bücher.example.", ipv6=ipv6)
+    assert wire[12:-4] == b"\x0dxn--bcher-kva\x07example\x00"
+    assert wire[-4:] == struct.pack(">HH", rrtype, 1)
 
 
 def test_wire_format_round_trip():
     msg = _answer("ams.example.net", ["87.199.195.89", "87.199.195.90"])
-    assert parse_a_records(msg) == ["87.199.195.89", "87.199.195.90"]
+    assert parse_address_records(msg) == ["87.199.195.89", "87.199.195.90"]
+
+
+def test_aaaa_wire_format_filters_wrong_family_and_truncated_records():
+    msg = _answer("x.example", ["1.2.3.4", "2a03::1"], ipv6=True)
+    assert parse_address_records(msg, ipv6=True) == ["2a03::1"]
+    assert parse_address_records(msg) == ["1.2.3.4"]
+    with pytest.raises(ValueError):
+        parse_address_records(msg[:-1], ipv6=True)
 
 
 def test_nxdomain_has_no_answers():
-    assert parse_a_records(_answer("nope.example", [], rcode=3)) == []
+    assert parse_address_records(_answer("nope.example", [], rcode=3)) == []
 
 
 def test_malformed_response_raises():
     with pytest.raises(ValueError):
-        parse_a_records(b"\x00\x01garbage")
+        parse_address_records(b"\x00\x01garbage")
 
 
 @pytest.mark.parametrize(
@@ -59,11 +79,41 @@ def test_malformed_response_raises():
         ("127.0.0.1", False),
         ("10.10.34.35", False),  # an ISP block page on a private address
         ("198.18.0.5", False),  # our own fake-IP range
-        ("2a03:2880::1", False),  # the data plane is IPv4-only
+        ("2a03:2880::1", True),
+        ("2a03:2880::1%eth0", False),
+        ("::", False),
+        ("::1", False),
+        ("fc00::1", False),
+        ("fe80::1", False),
+        ("fec0::1", False),
+        ("ff02::1", False),
+        ("::ffff:1.2.3.4", False),
+        ("64:ff9b::7f00:1", False),
+        ("2002:7f00:1::1", False),
+        ("2001:db8::1", False),
+        ("3fff::1", False),
     ],
 )
-def test_only_public_unicast_ipv4_is_accepted(ip, ok):
+def test_only_public_unicast_is_accepted(ip, ok):
     assert acceptable(ip) is ok
+
+
+def test_ipv6_route_check_requires_public_source_and_sends_no_packets(monkeypatch):
+    monkeypatch.setattr(socket, "has_ipv6", True)
+    with patch.object(socket, "socket") as create:
+        probe = create.return_value.__enter__.return_value
+        assert not endpoints.ipv6_available("not-a-literal")
+        create.assert_not_called()
+        probe.getsockname.return_value = ("2a03::1", 12345, 0, 0)
+        assert endpoints.ipv6_available("2a03::2")
+        create.assert_called_once_with(socket.AF_INET6, socket.SOCK_DGRAM)
+        probe.connect.assert_called_once_with(("2a03::2", 443))
+        probe.getsockname.return_value = ("fe80::1", 12345, 0, 0)
+        assert not endpoints.ipv6_available()
+        probe.connect.side_effect = OSError("no route")
+        assert not endpoints.ipv6_available()
+        probe.send.assert_not_called()
+        probe.sendto.assert_not_called()
 
 
 def test_custom_doh_goes_first_without_duplicates():
@@ -86,7 +136,7 @@ def _client(by_url: dict[str, list[str] | int]) -> httpx.AsyncClient:
 
 
 async def test_resolve_falls_through_dead_doh_to_the_next(monkeypatch):
-    async def no_system(host):
+    async def no_system(host, *, ipv6):
         raise AssertionError("must not reach the router's resolver")
 
     monkeypatch.setattr(endpoints, "via_system", no_system)
@@ -96,7 +146,7 @@ async def test_resolve_falls_through_dead_doh_to_the_next(monkeypatch):
 
 
 async def test_resolve_uses_the_routers_resolver_when_all_doh_is_blocked(monkeypatch):
-    async def system(host):
+    async def system(host, *, ipv6):
         return ["87.199.195.89"]
 
     monkeypatch.setattr(endpoints, "via_system", system)
@@ -105,12 +155,61 @@ async def test_resolve_uses_the_routers_resolver_when_all_doh_is_blocked(monkeyp
 
 
 async def test_a_sinkhole_answer_is_not_a_result(monkeypatch):
-    async def system(host):
+    async def system(host, *, ipv6):
         return ["0.0.0.0"]
 
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda: False)
     monkeypatch.setattr(endpoints, "via_system", system)
     client = _client({"https://1.1.1.1/dns-query": ["127.0.0.1"]})
     assert await resolve("ams.example.net", client, doh_sources("")) is None
+
+
+@pytest.mark.parametrize(
+    ("wan6", "a", "queries", "expected"),
+    [
+        (True, ["1.2.3.4"], [1], "1.2.3.4"),
+        (True, [], [1, 28], "2a03::2"),
+        (False, [], [1], None),
+    ],
+)
+async def test_doh_prefers_a_and_only_uses_routable_aaaa(monkeypatch, wan6, a, queries, expected):
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        wire = base64.urlsafe_b64decode(req.url.params["dns"] + "===")
+        kind, cls = struct.unpack(">HH", wire[-4:])
+        seen.append(kind)
+        assert cls == 1
+        ips = a if kind == 1 else ["2a03::1", "2a03::2"]
+        return httpx.Response(200, content=_answer("x.example", ips, ipv6=kind == 28))
+
+    async def system(host, *, ipv6):
+        return ["8.8.8.8"] if not ipv6 and wan6 else []
+
+    monkeypatch.setattr(endpoints, "via_system", system)
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: wan6 and ip != "2a03::1")
+    url = "https://1.1.1.1/dns-query"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        answer = await resolve("x.example", client, [url])
+    assert seen == queries
+    assert answer == (([expected], url) if expected else None)
+
+
+async def test_system_resolver_can_return_aaaa_after_a_lookup_error(monkeypatch):
+    import asyncio
+
+    families = []
+
+    async def lookup(host, port, *, family, type):
+        families.append(family)
+        if family == socket.AF_INET:
+            raise socket.gaierror("no A record")
+        return [(family, type, 0, "", ("2a03::1", 0, 0, 0))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip=None: True)
+    assert await resolve("x.example", _client({}), []) == (["2a03::1"], "system")
+    assert families == [socket.AF_INET, socket.AF_INET6]
 
 
 def _state(tmp_path, hosts: list[str], known: dict[str, str] | None = None) -> State:
@@ -154,6 +253,28 @@ async def test_refresh_keeps_the_last_good_address_when_nothing_answers(tmp_path
     assert changed == {} and forget == set()
 
 
+async def test_ipv6_pin_survives_temporary_route_loss_and_yields_to_ipv4(tmp_path, monkeypatch):
+    host = "a.example.net"
+    st = _state(tmp_path, [host], known={host: "2a03::1"})
+    result = None
+
+    async def resolve(host, client, sources):
+        return result
+
+    monkeypatch.setattr(endpoints, "resolve", resolve)
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip: True)
+    assert await refresh(st, _client({})) == ({}, set())
+    result = (["2a03::2", "2a03::1"], "system")
+    assert await refresh(st, _client({})) == ({}, set())
+    result = None
+    monkeypatch.setattr(endpoints, "ipv6_available", lambda ip: False)
+    assert endpoints.unroutable_ipv6(st.snapshot()) == {host}
+    assert await refresh(st, _client({})) == ({}, set())
+    result = (["1.2.3.4"], "system")
+    changed, forget = await refresh(st, _client({}))
+    assert changed[host].ip == "1.2.3.4" and not forget
+
+
 def test_server_hostnames_skips_ip_literals():
     servers = [
         Server(id="a:443", name="a", country="NL", host="ams.example.net", port=443),
@@ -189,6 +310,14 @@ def test_config_dials_the_remembered_address_but_checks_the_name():
     pinned = next(o for o in build_config(d)["outbounds"] if o["tag"].startswith("s1/"))
     assert pinned["server"] == "87.199.195.89"
     assert pinned["tls"]["server_name"] == "ams.example.net"
+
+    d.endpoints[srv.host].ip = "2a03::1"
+    cfg = build_config(d)
+    pinned = next(o for o in cfg["outbounds"] if o["tag"].startswith("s1/"))
+    assert pinned["server"] == "2a03::1"
+    assert pinned["tls"]["server_name"] == srv.host
+    assert not endpoints.server_addresses(d)
+    assert not any(s.get("predefined", {}).get(srv.host) for s in cfg["dns"]["servers"])
 
 
 def test_server_addresses_cover_literal_and_pinned_hosts():
@@ -354,7 +483,6 @@ async def test_an_unresolvable_host_is_warned_about_once(tmp_path, monkeypatch, 
 
 
 def test_shared_vmess_or_plugin_address_excludes_even_a_dedicated_alias():
-    import base64
     import json
 
     from kitewrt.endpoints import bypass_endpoints

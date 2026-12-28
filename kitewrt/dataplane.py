@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from kitewrt import diag, divert, egress_guard, killswitch, rulesets
+from kitewrt import diag, divert, egress_guard, endpoints, killswitch, rulesets
 from kitewrt.endpoints import InstalledEndpoints
 from kitewrt.rules import parse_singbox_rules
 from kitewrt.rulesets import ensure_present
@@ -414,8 +414,17 @@ class SingBoxDataPlane:
         """The config for `snap`, with remote rule-sets made local — and their
         files guaranteed to exist, since a missing local file is as fatal at
         startup as the failed download it replaces."""
+        # sing-box waits for AAAA as well as A with prefer_ipv4. Do not
+        # incur that delay on routers without an IPv6 route.
+        ipv6_wan = endpoints.ipv6_available()
+        # WAN may be down at boot. Suppress unusable pins for this build
+        # without deleting the last good AAAA or writing state during startup.
+        stale = endpoints.unroutable_ipv6(snap)
+        if stale:
+            pins = {h: ep for h, ep in snap.endpoints.items() if h not in stale}
+            snap = snap.model_copy(update={"endpoints": pins})
         if self._ruleset_dir is None:
-            return build_config(snap)
+            return build_config(snap, ipv6_wan=ipv6_wan)
         ensure_present(snap.rule_sets, self._ruleset_dir)
         kinds = rulesets.kinds(snap.rule_sets, self._ruleset_dir)
         if snap.rule_set_outbound:
@@ -427,7 +436,9 @@ class SingBoxDataPlane:
                     "rules": rulesets.standalone_rules(snap.rule_set_outbound, tag, kinds.get(tag)),
                 }
             )
-        return build_config(snap, ruleset_dir=self._ruleset_dir, ruleset_kinds=kinds)
+        return build_config(
+            snap, ipv6_wan=ipv6_wan, ruleset_dir=self._ruleset_dir, ruleset_kinds=kinds
+        )
 
     async def ensure_materialized(
         self, snap: Data, *, required_hosts: set[str] | None = None
