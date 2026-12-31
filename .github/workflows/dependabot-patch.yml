@@ -1,0 +1,49 @@
+name: Dependabot patch auto-merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  enable:
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.changed_files == 1 &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Never check out or execute the PR. Keep Dependabot signature checks on.
+      - id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Request squash after required checks
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' &&
+          steps.metadata.outputs.maintainer-changes == 'false' &&
+          !contains(steps.metadata.outputs.dependency-names, ',')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          file=$(gh api "repos/$REPO/pulls/$NUMBER/files" --jq 'if length == 1 and .[0].status == "modified" then .[0].filename else "" end')
+          case "$file" in
+            uv.lock|web/package-lock.json) ;;
+            *) exit 0 ;;
+          esac
+          # Without a ruleset, --auto could merge before CI finishes.
+          gh api "repos/$REPO/rules/branches/main" | jq -e '
+            any(.[]; .type == "required_status_checks" and
+              .parameters.strict_required_status_checks_policy and
+              (.parameters.required_status_checks | length > 0))'
+          gh pr merge "$NUMBER" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
