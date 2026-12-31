@@ -45,7 +45,6 @@ async def test_local_shell_timeout_kills_descendant_with_inherited_pipes(tmp_pat
     with pytest.raises(SSHError, match="timed out"):
         await asyncio.wait_for(task, timeout=2)
     pid = int(pidfile.read_text())
-    # Linux may briefly retain a zombie for init to reap; a zombie has exited.
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -57,7 +56,9 @@ async def test_local_shell_timeout_kills_descendant_with_inherited_pipes(tmp_pat
             # init can reap the exited child after kill(pid, 0) above but
             # before this read. Disappearance is successful cleanup too.
             return
-        assert state == "Z"
+        # During reaping Linux can expose X (dead) between Z (zombie)
+        # and removal from /proc. Neither state can keep the pipes open.
+        assert state in {"Z", "X"}
     else:
         # macOS has no procfs. ps also tolerates the process disappearing
         # between the liveness probe and this observation.
