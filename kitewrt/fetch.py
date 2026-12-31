@@ -252,6 +252,16 @@ async def _fetch_url(
         ):
             cause: BaseException | None = exc
             while cause is not None:
+                # A proxy can accept CONNECT then close during the TLS handshake.
+                # Only the HTTPS subscription refresh has a direct retry. Keep
+                # certificate errors, TLS alerts and mid-body EOFs out of it.
+                if (
+                    via_proxy
+                    and isinstance(exc, httpx.ConnectError)
+                    and isinstance(cause, ssl.SSLEOFError)
+                    and getattr(cause, "reason", None) == "UNEXPECTED_EOF_WHILE_READING"
+                ):
+                    raise FetchTransportError(error) from exc
                 if isinstance(cause, ssl.SSLError):
                     raise FetchError(error) from exc
                 cause = cause.__cause__ or cause.__context__

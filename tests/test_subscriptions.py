@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ssl
 from unittest.mock import AsyncMock
 
 import httpx
@@ -247,6 +248,11 @@ async def test_manual_refresh_uses_selection_at_commit(tmp_path):
         ("transport", "https", False, 1),
         ("transport", "https", True, 0),
         ("transport", "http", False, 0),
+        ("connect_eof", "https", False, 1),
+        ("connect_eof", "https", True, 0),
+        ("read_eof", "https", False, 0),
+        ("cert", "https", False, 0),
+        ("alert", "https", False, 0),
         ("http", "https", False, 0),
         ("parse", "https", False, 0),
     ],
@@ -261,6 +267,15 @@ async def test_refresh_retries_only_transport_failures_over_validated_https(
     hits = []
 
     def via_proxy(req):
+        if failure in ("connect_eof", "read_eof"):
+            eof = ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "unexpected EOF")
+            eof.reason = "UNEXPECTED_EOF_WHILE_READING"
+            error = httpx.ConnectError if failure == "connect_eof" else httpx.ReadError
+            raise error("") from eof
+        if failure == "cert":
+            raise httpx.ConnectError("") from ssl.SSLCertVerificationError()
+        if failure == "alert":
+            raise httpx.ConnectError("") from ssl.SSLError("TLS alert")
         if failure == "transport":
             raise httpx.ReadTimeout("upstream unavailable")
         return httpx.Response(403 if failure == "http" else 200, content=b"")
@@ -280,4 +295,5 @@ async def test_refresh_retries_only_transport_failures_over_validated_https(
         else:
             assert bool(result) == bool(direct_requests)
         assert len(hits) == direct_requests
-        assert validated.await_count == int(failure == "transport" and scheme == "https")
+        retryable = failure in ("transport", "connect_eof") and scheme == "https"
+        assert validated.await_count == int(retryable)

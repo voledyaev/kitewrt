@@ -36,7 +36,9 @@ or turn the VPN off. Deleting the selected subscription also leaves the VPN sett
 unchanged. **LAN blocked** indicates that KiteWrt could not verify the selected
 server. Forwarding resumes after verification succeeds. The router can retry an
 HTTPS subscription refresh directly if the proxy path fails, so the provider can
-see the router’s WAN address for that request.
+see the router’s WAN address for that request. This includes an unexpected
+disconnect while opening TLS through the proxy. Certificate validation
+failures and TLS alerts do not trigger a direct retry.
 
 **Router reachability** checks external sites from the router. With VPN on it
 uses the local proxy and its routing rules. With VPN off it tests the direct
